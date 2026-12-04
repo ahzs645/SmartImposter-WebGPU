@@ -6,6 +6,8 @@ const CORRIDOR_METRES = 480
 const MAX_CORRIDOR_CELLS = 96_000
 const MAX_STEMS = 500_000
 const WATER_BANK_METRES = 0.5
+const WATER_INTERIOR_METRES = 64
+const WATER_INTERIOR_ADJUST_METRES = 4
 const METRES_PER_DEGREE = 111_320
 
 function numbers(value) {
@@ -145,16 +147,29 @@ function terrainOf(scene, grids) {
   }
   for (let i = 0; i < size; i++) view.setFloat32(32 + i * 4, axes[i], true)
   for (let j = 0; j < size; j++) for (let i = 0; i < size; i++) heights[j * size + i] = sourceHeight(axes[i], -axes[j])
-  paint(axes, scene.water ?? [], (index, polygon) => {
-    if (!finite(heights[index]) || !finite(polygon.elevationMeters)) return
-    const surface = polygon.elevationMeters
-    // A polygon sampled at its lowest bank can include steep land. Limit bed
-    // adjustment so a generalized water boundary cannot carve that terrain away.
-    if (heights[index] - surface > WATER_BANK_METRES) return
-    heights[index] = Math.min(heights[index], surface - 0.4)
-    water[index] = surface - heights[index]
-    banks[index] = 255
-  })
+  if (scene.water?.length) {
+    const levels = new Float32Array(count).fill(NaN)
+    paint(axes, scene.water, (index, polygon) => {
+      if (finite(heights[index]) && finite(polygon.elevationMeters)) levels[index] = polygon.elevationMeters
+    })
+    const inside = axes.map((axis) => lowerBound(axes, axis - WATER_INTERIOR_METRES) - 1)
+    const outside = axes.map((axis) => lowerBound(axes, axis + WATER_INTERIOR_METRES))
+    for (let j = 0; j < size; j++) for (let i = 0; i < size; i++) {
+      const index = j * size + i, surface = levels[index]
+      if (!finite(surface)) continue
+      // A flat water surface can sit below the DEM in the middle of a lake.
+      // Restrict the adjustment at generalized banks, where those posts can be dry ground.
+      const west = inside[i], east = outside[i], north = inside[j], south = outside[j]
+      const openWater = west >= 0 && east < size && north >= 0 && south < size
+        && levels[j * size + west] === surface && levels[j * size + east] === surface
+        && levels[north * size + i] === surface && levels[south * size + i] === surface
+      const limit = openWater ? WATER_INTERIOR_ADJUST_METRES : WATER_BANK_METRES
+      if (heights[index] - surface > limit) continue
+      heights[index] = Math.min(heights[index], surface - 0.4)
+      water[index] = surface - heights[index]
+      banks[index] = 255
+    }
+  }
   return {
     bytes, half,
     coverage(east, north) {

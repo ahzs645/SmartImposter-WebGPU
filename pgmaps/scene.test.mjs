@@ -83,3 +83,12 @@ test('a water boundary cannot carve away high ground', () => {
   const view = new DataView(terrain.bytes.buffer)
   assert.equal(view.getFloat32(44 + 9 * 4 + 6 * 4, true), 8)
 })
+
+test('a lake can sit just below its DEM without flooding its banks', () => {
+  const src = smallScene()
+  src.terrain = { west: -100, south: -100, spacing: 10, columns: 21, rows: 21, heights: Array(21 ** 2).fill(102) }
+  src.water = [{ elevationMeters: 100, rings: [[[-90, -90], [90, -90], [90, 90], [-90, 90]]] }]
+  const { terrain } = prepareScene(src, [variant])
+  assert(terrain.coverage(0, 0) < 100)
+  assert.equal(terrain.coverage(80, 0), 102)
+})
