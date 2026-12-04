@@ -5,7 +5,7 @@ const MAX_COARSE_GRID = 240
 const CORRIDOR_METRES = 480
 const MAX_CORRIDOR_CELLS = 96_000
 const MAX_STEMS = 500_000
-const WATER_BANK_METRES = 4
+const WATER_BANK_METRES = 0.5
 const METRES_PER_DEGREE = 111_320
 
 function numbers(value) {

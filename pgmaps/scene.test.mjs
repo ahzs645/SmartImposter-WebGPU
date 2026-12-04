@@ -75,10 +75,11 @@ test('the coarse roadside forest is dense and fixed as the camera moves', () => 
 
 test('a water boundary cannot carve away high ground', () => {
   const src = smallScene()
-  src.water = [{ elevationMeters: 105, rings: [[[-12, -12], [12, -12], [12, 12], [-12, 12]]] }]
+  src.water = [{ elevationMeters: 108, rings: [[[-12, -12], [12, -12], [12, 12], [-12, 12]]] }]
   const { terrain } = prepareScene(src, [variant])
   assert.equal(terrain.coverage(-10, -10), 100)
+  assert.equal(terrain.coverage(0, -10), 110)
   assert.equal(terrain.coverage(0, 0), 210)
   const view = new DataView(terrain.bytes.buffer)
-  assert.equal(view.getFloat32(44 + 9 * 4 + 6 * 4, true), 5)
+  assert.equal(view.getFloat32(44 + 9 * 4 + 6 * 4, true), 8)
 })
