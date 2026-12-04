@@ -15,12 +15,14 @@ fn main() {
         .map(|p| p.file_stem().unwrap().to_string_lossy().into_owned())
         .collect();
     names.sort();
+    let pgmaps = std::env::var_os("CARGO_FEATURE_PGMAPS").is_some();
     let mut out = String::new();
     for n in &names {
         let path = dir.join(format!("{n}.rs"));
         println!("cargo:rerun-if-changed={}", path.display());
         writeln!(out, "#[path = {:?}]\npub mod {n};", path.to_string_lossy().replace('\\', "/")).unwrap();
     }
+    if pgmaps { names.retain(|name| name == "tz_forest"); }
     writeln!(out, "/// Every technique in `src/techniques`, by file name.").unwrap();
     writeln!(out, "pub fn all() -> Vec<&'static Entry> {{\n    vec![{}]\n}}", names.iter().map(|n| format!("&{n}::ENTRY")).collect::<Vec<_>>().join(", ")).unwrap();
     std::fs::write(std::path::Path::new(&std::env::var("OUT_DIR").unwrap()).join("registry.rs"), out).unwrap();

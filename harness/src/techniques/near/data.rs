@@ -29,10 +29,11 @@ pub fn fetch_sync(url: &str) -> Result<Vec<u8>, String> {
     if let Some(map) = js_sys::Reflect::get(&js_sys::global(), &JsValue::from_str("siFiles")).ok().and_then(|m| m.dyn_into::<js_sys::Map>().ok()) {
         let key = JsValue::from_str(url);
         if let Ok(a) = map.get(&key).dyn_into::<js_sys::Uint8Array>() {
-            map.delete(&key);
+            if !url.starts_with("packs/pgmaps/") { map.delete(&key); }
             return Ok(a.to_vec());
         }
     }
+    if url.starts_with("packs/pgmaps/") { return Err(format!("Missing prepared mesh: {url}")); }
     let f = js_sys::Function::new_with_args(
         "url",
         "var x = new XMLHttpRequest(); x.open('GET', url, false); x.overrideMimeType('text/plain; charset=x-user-defined'); x.send();

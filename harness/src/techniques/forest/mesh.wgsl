@@ -26,7 +26,7 @@ struct TreeRec {
     data: u32,
     plant: u32,
     first_part: u32,
-    pad: u32,
+    width: f32,
 }
 
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -155,21 +155,22 @@ fn vs_mesh(v: MeshIn) -> MeshOut {
     let n_obj = oct_decode((vec2f(v.packed.xy) - 128.0) / 127.0);
     let n_plant = vec3f(dot(part.m0.xyz, n_obj), dot(part.m1.xyz, n_obj), dot(part.m2.xyz, n_obj));
     let rot = plant_rot(tree.yaw, vec2f(tree.up_x, tree.up_z));
-    let world = tree.pos + rot * (p_plant * tree.scale);
-    let centre_w = tree.pos + rot * (info.center_radius.xyz * tree.scale);
+    let dimensions = vec3f(tree.width, tree.scale, tree.width);
+    let world = tree.pos + rot * (p_plant * dimensions);
+    let centre_w = tree.pos + rot * (info.center_radius.xyz * dimensions);
     let to_cam = frame.cam_pos.xyz - centre_w;
     let dist = length(to_cam);
     var o: MeshOut;
     o.clip = frame.view_proj * vec4f(world - frame.cam_pos.xyz, 1.0);
     o.rel = world - frame.cam_pos.xyz;
-    o.normal = rot * normalize(n_plant);
+    o.normal = rot * normalize(n_plant / dimensions);
     o.uv = v.uv;
     o.p_plant = p_plant;
     o.cover = f32(v.packed.w) / 255.0;
     o.ids = vec4u(v.packed.z, tree.data, tree.plant, v.inst.y - tree.first_part);
     o.fade = tree.fade;
-    o.view_plant = (to_cam / dist) * rot;
-    o.scale_dist = vec2f(tree.scale, dist);
+    o.view_plant = normalize((to_cam * rot) / dimensions);
+    o.scale_dist = vec2f(max(tree.width, tree.scale), dist);
     o.index = v.index;
     return o;
 }
@@ -269,6 +270,14 @@ fn mesh_color(v: MeshOut) -> MeshMat {
         albedo = bc.rgb * ue_tint(info.bark_tint.rgb);
         nrm_tex = bn.rgb;
         ao = pow(bn.b, 1.5);
+    }
+    if (fu.mode.w != 0u) {
+        let palette = select(info.bark_tint.rgb, info.leaf_tint.rgb, leaf);
+        let detail = 0.82 + 0.35 * vnoise(v.p_plant.xz * 4.0 + vec2f(v.p_plant.y * 3.0));
+        albedo = palette * tree_tint(seed, select(0.0, 1.0, leaf)) * detail;
+        ao = select(0.85, 0.95, leaf);
+        trans = select(vec3f(0.0), albedo * info.trans.rgb, leaf);
+        nrm_tex = vec3f(0.5, 0.5, 1.0);
     }
     // normal map (DirectX convention); the back of a leaf sees the mirrored bumps
     let xy = nrm_tex.rg * 2.0 - 1.0;

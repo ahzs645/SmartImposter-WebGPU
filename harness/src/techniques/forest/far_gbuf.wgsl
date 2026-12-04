@@ -41,7 +41,7 @@ fn fs_gbuf(@builtin(position) pos: vec4f) -> FarOut {
     var o: FarOut;
     o.a = textureSampleLevel(atlas_albedo, atlas_sampler, at, layer, v.lod);
     let n = oct_decode(textureSampleLevel(atlas_normal, atlas_sampler, at, layer, v.lod).rg * 2.0 - 1.0);
-    o.n = vec4f(normalize(to_world(v.cs, n)), 0.0);
+    o.n = vec4f(normalize(to_world(v.cs, n / vec3f(t.width, t.scale, t.width))), 0.0);
     o.v = textureSampleLevel(atlas_vis, atlas_sampler, at, layer, clamp(v.lod - 1.0, 0.0, max(info.atlas.w - 2.0, 0.0)));
     // (the record keeps the variant and the tint seed; these scenes have no dryness)
     o.id = vec2u(v.vid | (t.seed << 8u), 1u | (3u << 4u));

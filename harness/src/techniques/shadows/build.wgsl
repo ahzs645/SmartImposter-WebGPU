@@ -41,14 +41,17 @@ struct Box {
 
 // Plant i's box in the world (build.rs Boxes::get).
 fn plant_box(i: u32) -> Box {
-    let k = i * 6u;
+    let k = i * 8u;
     let pos = vec3f(bitcast<f32>(inst[k]), bitcast<f32>(inst[k + 1u]), bitcast<f32>(inst[k + 2u]));
     let packed = inst[k + 3u];
     let info = variants[inst[k + 4u] & 0xFFu];
     let scale = f32(packed >> 16u) * (4.0 / 65535.0);
+    let size = vec2f(bitcast<f32>(inst[k + 6u]), bitcast<f32>(inst[k + 7u]));
+    let width = select(scale, size.x, size.x > 0.0);
+    let height = select(scale, size.y, size.y > 0.0);
     let m = B.grid.w;
     if (inst[k + 5u] != 0u) {
-        let far = length(max(abs(info.bmin.xyz), abs(info.bmax.xyz))) * scale + m;
+        let far = length(max(abs(info.bmin.xyz), abs(info.bmax.xyz))) * max(width, height) + m;
         return Box(pos - vec3f(far), pos + vec3f(far));
     }
     let yaw = f32(packed & 0xFFFFu) * (2.0 * PI / 65536.0);
@@ -63,7 +66,7 @@ fn plant_box(i: u32) -> Box {
         lo = min(lo, w);
         hi = max(hi, w);
     }
-    return Box(vec3f(pos.x + lo.x * scale - m, pos.y + info.bmin.y * scale - m, pos.z + lo.y * scale - m), vec3f(pos.x + hi.x * scale + m, pos.y + info.bmax.y * scale + m, pos.z + hi.y * scale + m));
+    return Box(vec3f(pos.x + lo.x * width - m, pos.y + info.bmin.y * height - m, pos.z + lo.y * width - m), vec3f(pos.x + hi.x * width + m, pos.y + info.bmax.y * height + m, pos.z + hi.y * width + m));
 }
 
 // The cells a box covers: xy the first, zw the last; z < x when it lies off the grid.

@@ -28,7 +28,7 @@ struct TreeRec {
     data: u32,
     plant: u32,
     first_part: u32,
-    pad: u32,
+    width: f32,
 }
 
 #[repr(C)]
@@ -175,7 +175,8 @@ impl Meshes {
     #[allow(clippy::type_complexity)]
     fn load(ctx: &Ctx, world: &World) -> (Vec<Option<VariantMeshes>>, Vec<Bucket>, Vec<[f32; 12]>, Vec<(f32, f32)>, f64, wgpu::BindGroupLayout) {
         let d = &ctx.device;
-        let pack = data::url_param("pack").unwrap_or_else(|| "temperate8".into());
+        let pack = if world.scene.has_widths() { "pgmaps".into() }
+            else { data::url_param("pack").unwrap_or_else(|| "temperate8".into()) };
         let base = format!("packs/{pack}/");
         let mat_sampler = d.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("forest materials"),
@@ -313,9 +314,9 @@ impl Meshes {
     /// forest's variant table and uniform block (forest/shared.wgsl); `shader` the mesh shader's source.
     pub fn new(ctx: &Ctx, world: &World, info_buf: &wgpu::Buffer, fu_buf: &wgpu::Buffer, shader: &str) -> Self {
         let d = &ctx.device;
-        let t0 = web_sys::window().and_then(|w| w.performance()).map_or(0.0, |p| p.now());
+        let t0 = crate::now();
         let (meshes, buckets, part_recs, species, megabytes, mat_layout) = Self::load(ctx, world);
-        let load_ms = web_sys::window().and_then(|w| w.performance()).map_or(0.0, |p| p.now()) - t0;
+        let load_ms = crate::now() - t0;
         let parts_buf = ctx.buffer_with("forest mesh parts", wgpu::BufferUsages::STORAGE, bytemuck::cast_slice(&part_recs));
         let trees_buf = d.create_buffer(&wgpu::BufferDescriptor { label: Some("forest mesh trees"), size: (MAX_TREES * std::mem::size_of::<TreeRec>()) as u64, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let part_inst_cap = 1 << 20;
@@ -466,35 +467,39 @@ impl Meshes {
                 let p = &tilted[i - upright.len()];
                 (Vec3::from(p.pos), p.scale, p.yaw, p.up_x, p.up_z, p.data)
             };
+            let width = world.scene.width_scale(i, scale);
+            let axes = Vec3::new(width, scale, width);
+            let extent = scale.max(width);
             let vi = variant_of(data);
             let Some(vm) = meshes[vi].as_ref() else { return };
             let v = &world.variants[vi];
-            if (pos - cam).length_squared() > (far * v.lod_scale + 2.0 * v.radius * scale + 2.0).powi(2) || trees.len() >= MAX_TREES {
+            if frame.gap_hides(pos, (v.bmax.x - v.bmin.x) * width * 0.5) { return; }
+            if (pos - cam).length_squared() > (far * v.lod_scale + 2.0 * v.radius * extent + 2.0).powi(2) || trees.len() >= MAX_TREES {
                 return;
             }
             let rot = plant_rot(yaw, up_x, up_z);
-            let centre = pos + rot * (v.center * scale);
+            let centre = pos + rot * (v.center * axes);
             let d = centre.distance(cam);
             let fade = band_fade(lod, band, d / v.lod_scale.max(1e-3));
             if fade <= 0.0 {
                 return;
             }
-            let r_tree = v.radius * scale;
+            let r_tree = v.radius * extent;
             let inside = frame.planes.iter().map(|p| p.truncate().dot(centre) + p.w).fold(f32::MAX, f32::min);
             if inside < -r_tree {
                 return;
             }
             let whole = inside >= r_tree;
             let slot = trees.len() as u32;
-            trees.push(TreeRec { pos: pos.to_array(), scale, yaw, up_x, up_z, fade, data, plant: pi, first_part: vm.first_part, pad: 0 });
+            trees.push(TreeRec { pos: pos.to_array(), scale, yaw, up_x, up_z, fade, data, plant: pi, first_part: vm.first_part, width });
             for (kk, part) in vm.parts.iter().enumerate() {
-                let c = pos + rot * (part.centre * scale);
-                let r = part.radius * scale;
+                let c = pos + rot * (part.centre * axes);
+                let r = part.radius * extent;
                 if !whole && !frame.sphere_visible(c, r) {
                     continue;
                 }
                 let dd = (c.distance(cam) - r).max(0.05);
-                let allowed = k * dd * frame.pixel_angle / (part.scale * scale).max(1e-6);
+                let allowed = k * dd * frame.pixel_angle / (part.scale * extent).max(1e-6);
                 let levels = &vm.levels[part.first_level as usize..(part.first_level + part.level_count) as usize];
                 let mut pick = levels[0].1;
                 for l in levels {

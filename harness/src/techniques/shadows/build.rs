@@ -33,10 +33,11 @@ impl Boxes<'_> {
         let p = &self.inst[i];
         let v = &self.variants[variant_of(p.data)];
         let yaw = (p.yaw_scale & 0xFFFF) as f32 * (std::f32::consts::TAU / 65536.0);
-        let scale = (p.yaw_scale >> 16) as f32 * (4.0 / 65535.0);
+        let packed = (p.yaw_scale >> 16) as f32 * (4.0 / 65535.0);
+        let [width, height] = if p.size[0] > 0.0 { p.size } else { [packed; 2] };
         if p.tilt != [0, 0] {
             // lying on a slope: the sphere around its base that holds the box however it is turned
-            let far = v.bmin.abs().max(v.bmax.abs()).length() * scale + MARGIN;
+            let far = v.bmin.abs().max(v.bmax.abs()).length() * width.max(height) + MARGIN;
             return ([p.pos[0] - far, p.pos[1] - far, p.pos[2] - far], [p.pos[0] + far, p.pos[1] + far, p.pos[2] + far]);
         }
         let (s, c) = yaw.sin_cos();
@@ -48,8 +49,8 @@ impl Boxes<'_> {
             hi = [hi[0].max(wx), hi[1].max(wz)];
         }
         (
-            [p.pos[0] + lo[0] * scale - MARGIN, p.pos[1] + v.bmin.y * scale - MARGIN, p.pos[2] + lo[1] * scale - MARGIN],
-            [p.pos[0] + hi[0] * scale + MARGIN, p.pos[1] + v.bmax.y * scale + MARGIN, p.pos[2] + hi[1] * scale + MARGIN],
+            [p.pos[0] + lo[0] * width - MARGIN, p.pos[1] + v.bmin.y * height - MARGIN, p.pos[2] + lo[1] * width - MARGIN],
+            [p.pos[0] + hi[0] * width + MARGIN, p.pos[1] + v.bmax.y * height + MARGIN, p.pos[2] + hi[1] * width + MARGIN],
         )
     }
 

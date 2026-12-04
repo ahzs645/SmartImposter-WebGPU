@@ -53,6 +53,7 @@ fn json_str(s: &str) -> String {
 pub struct Harness {
     ctx: Ctx,
     surface: wgpu::Surface<'static>,
+    surface_config: wgpu::SurfaceConfiguration,
     adapter_info: String,
     present: env::Present,
     variants: Vec<pack::Variant>,
@@ -67,6 +68,8 @@ pub struct Harness {
     still: u32,
     last: Option<FrameInfo>,
     debug: u32,
+    viewing_gap: [f32; 4],
+    scene_weather: [f32; 4],
 }
 
 /// The techniques built into this harness: a JSON list of { name, about }.
@@ -80,10 +83,20 @@ pub fn technique_list() -> String {
 impl Harness {
     /// Set WebGPU up on `canvas` (its width and height are the picture's size).
     pub async fn create(canvas: web_sys::HtmlCanvasElement, fov_y_deg: f32) -> Result<Harness, JsValue> {
-        console_error_panic_hook::set_once();
         let (width, height) = (canvas.width(), canvas.height());
+        Self::create_for_surface(wgpu::SurfaceTarget::Canvas(canvas), width, height, fov_y_deg).await
+    }
+
+    /// Start the same renderer on a canvas transferred to a worker.
+    pub async fn create_offscreen(canvas: web_sys::OffscreenCanvas, fov_y_deg: f32) -> Result<Harness, JsValue> {
+        let (width, height) = (canvas.width(), canvas.height());
+        Self::create_for_surface(wgpu::SurfaceTarget::OffscreenCanvas(canvas), width, height, fov_y_deg).await
+    }
+
+    async fn create_for_surface(target: wgpu::SurfaceTarget<'static>, width: u32, height: u32, fov_y_deg: f32) -> Result<Harness, JsValue> {
+        console_error_panic_hook::set_once();
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let surface = instance.create_surface(wgpu::SurfaceTarget::Canvas(canvas)).map_err(js_err)?;
+        let surface = instance.create_surface(target).map_err(js_err)?;
         let adapter = instance
             .request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, compatible_surface: Some(&surface), ..Default::default() })
             .await
@@ -165,6 +178,7 @@ impl Harness {
         Ok(Harness {
             ctx,
             surface,
+            surface_config: config,
             adapter_info,
             present,
             variants: Vec::new(),
@@ -179,7 +193,28 @@ impl Harness {
             still: 0,
             last: None,
             debug: 0,
+            viewing_gap: [0.0; 4],
+            scene_weather: [0.0; 4],
         })
+    }
+
+    /// Reconfigure size or lens while retaining the adapter and shared plant assets.
+    /// The caller starts the technique once after updating the view and scene.
+    pub fn set_viewport(&mut self, width: u32, height: u32, fov_y_deg: f32) -> Result<(), JsValue> {
+        if width == 0 || height == 0 || width.max(height) > self.ctx.limits.max_texture_dimension_2d ||
+            !(0.0 < fov_y_deg && fov_y_deg < 180.0) {
+            return Err(js_err("invalid viewport size or lens"));
+        }
+        if (self.ctx.targets.width, self.ctx.targets.height) != (width, height) {
+            let config = &mut self.surface_config;
+            config.width = width;
+            config.height = height;
+            self.surface.configure(&self.ctx.device, config);
+            self.ctx.targets = Targets::new(&self.ctx.device, width, height);
+            self.present = env::Present::new(&self.ctx, config.format);
+        }
+        self.ctx.fov_y_deg = fov_y_deg;
+        Ok(())
     }
 
     /// The adapter and its limits, as JSON.
@@ -190,6 +225,26 @@ impl Harness {
     /// The pack's light (pack.json "light").
     pub fn set_light(&mut self, sun_azimuth_deg: f32, sun_elevation_deg: f32, sun_intensity: f32, exposure: f32, haze: f32) {
         self.ctx.light = Light::new(sun_azimuth_deg, sun_elevation_deg, sun_intensity, exposure, haze);
+        self.still = 0;
+        self.last = None;
+    }
+
+    /// Road-view canopy clipping is display-only. The same wedge clips all bands and their shadows.
+    pub fn set_viewing_gap(&mut self, bearing_deg: f32, half_angle_deg: f32, metres: f32) {
+        let heading = bearing_deg.to_radians();
+        let gap = if metres > 0.0 {
+            [heading.sin(), -heading.cos(), half_angle_deg.to_radians().max(0.0), metres]
+        } else { [0.0; 4] };
+        if self.viewing_gap != gap {
+            self.viewing_gap = gap;
+            self.still = 0;
+            self.last = None;
+        }
+    }
+
+    /// The PGMaps weather values are sent independently of terrain and trees.
+    pub fn set_weather(&mut self, cloud: f32, snow: f32, extinction: f32, wind: f32) {
+        self.scene_weather = [cloud.clamp(0.0, 1.0), snow.clamp(0.0, 1.0), extinction.max(0.0), wind.max(0.0)];
     }
 
     /// A debug view (common.wgsl debug_view; the desktop's `--debug N`): 0 = the picture.
@@ -238,16 +293,33 @@ impl Harness {
     /// Build the environment and the technique. Everything must be loaded.
     pub fn start(&mut self, technique: &str) -> Result<(), JsValue> {
         let entry = techniques::find(technique).ok_or_else(|| js_err(format!("no technique named {technique}")))?;
-        let (Some(terrain), Some(scene), Some(atlases)) = (self.terrain.as_ref(), self.scene.as_ref(), self.atlases.as_ref()) else {
+        let (Some(terrain), Some(scene), Some(_)) = (self.terrain.as_ref(), self.scene.as_ref(), self.atlases.as_ref()) else {
             return Err(js_err("load the plants, the terrain and a scene first"));
         };
         self.environment = Some(env::Environment::new(&self.ctx, terrain, scene));
+        self.build_forest(entry);
+        Ok(())
+    }
+
+    /// A detailed tile replaces part of the coarse stand. Keep the surface, fixed ground,
+    /// mask and shared tree atlases mounted while preparing the replacement.
+    pub fn update_forest(&mut self, scene: Vec<u8>) -> Result<(), JsValue> {
+        let entry = techniques::find("forest").ok_or_else(|| js_err("no forest technique"))?;
+        if self.environment.is_none() {
+            return Err(js_err("the background must be drawn before applying its trees"));
+        }
+        self.load_scene(scene)?;
+        self.build_forest(entry);
+        Ok(())
+    }
+
+    fn build_forest(&mut self, entry: &'static techniques::Entry) {
+        let (terrain, scene, atlases) = (self.terrain.as_ref().unwrap(), self.scene.as_ref().unwrap(), self.atlases.as_ref().unwrap());
         let world = techniques::World { variants: &self.variants, terrain, scene, atlases, atlas_files: &self.atlas_files };
         self.technique = Some((entry, (entry.create)(&self.ctx, &world)));
         self.frame_index = 0;
         self.still = 0;
         self.last = None;
-        Ok(())
     }
 
     /// Height of the ground (or the water) at (x, z): for a camera that walks.
@@ -268,8 +340,12 @@ impl Harness {
         let cam = Camera { pos: glam::Vec3::new(x, y, z), yaw, pitch };
         self.still = if self.last.as_ref().is_some_and(|l| l.cam == cam) { self.still + 1 } else { 0 };
         let (w, h) = (self.ctx.targets.width, self.ctx.targets.height);
-        let info = FrameInfo::new(cam, self.ctx.fov_y_deg, w, h, self.frame_index, self.still, self.last.as_ref());
-        let uniform = FrameUniform::new(&info, &self.ctx.light, w, h, scene.forest_radius, terrain.half, scene.plant_count() as u32, self.debug);
+        let mut info = FrameInfo::new(cam, self.ctx.fov_y_deg, w, h, self.frame_index, self.still, self.last.as_ref());
+        info.viewing_gap = self.viewing_gap;
+        let mut uniform = FrameUniform::new(&info, &self.ctx.light, w, h, scene.forest_radius, terrain.half, scene.plant_count() as u32, self.debug);
+        uniform.viewing_gap = self.viewing_gap;
+        uniform.weather = self.scene_weather;
+        uniform.style[0] = u32::from(scene.has_widths());
         self.ctx.queue.write_buffer(&self.ctx.frame_buffer, 0, bytemuck::bytes_of(&uniform));
 
         let screen = match self.surface.get_current_texture() {
@@ -399,6 +475,10 @@ impl Harness {
     }
 }
 
-fn now() -> f64 {
-    web_sys::window().and_then(|w| w.performance()).map_or(0.0, |p| p.now())
+pub(crate) fn now() -> f64 {
+    use wasm_bindgen::JsCast;
+    js_sys::Reflect::get(&js_sys::global(), &JsValue::from_str("performance"))
+        .ok()
+        .and_then(|value| value.dyn_into::<web_sys::Performance>().ok())
+        .map_or(0.0, |performance| performance.now())
 }

@@ -22,7 +22,7 @@ mod near_data;
 #[path = "forest/near.rs"]
 mod near;
 
-use super::t5_canopy::{axis, build_height, f32s, parse_tables, texture, u32_at, upload_rgba16, CanopyU, GOLIT};
+use super::t5_canopy::{axis, build_height, f32s, generated_crowns, parse_tables, texture, u32_at, upload_rgba16, CanopyU, GOLIT};
 use super::t5_near::temporal::Temporal;
 use super::tf_far::Far;
 use super::ts_shadows::build::{plant_boxes, Grid};
@@ -151,9 +151,7 @@ fn pack_yaw_scale(yaw: f32, scale: f32) -> u32 {
     y | s << 16
 }
 
-fn now() -> f64 {
-    web_sys::window().and_then(|w| w.performance()).map_or(0.0, |p| p.now())
-}
+use crate::now;
 
 // ------------------------------------------------------------------------------- the march's plants
 
@@ -228,14 +226,17 @@ impl Quadtree {
             let v = &world.variants[vi];
             let node = &mut leaves[cell_of(&pos) as usize];
             let at = (node.first + node.count) as usize;
-            inst[at] = Instance { pos, yaw_scale: pack_yaw_scale(yaw, scale), data, tilt };
+            let width = world.scene.width_scale(number as usize, scale);
+            let size = if world.scene.has_widths() { [width, scale] } else { [0.0; 2] };
+            inst[at] = Instance { pos, yaw_scale: pack_yaw_scale(yaw, scale), data, tilt, size };
             plant[at] = number;
             node.count += 1;
             let p = Vec3::from(pos);
-            let r = (v.radius + v.center.length()) * scale;
+            let extent = scale.max(width);
+            let r = (v.radius + v.center.length()) * extent;
             node.lo = node.lo.min(p - r);
             node.hi = node.hi.max(p + r);
-            node.reach = node.reach.max(reach_of(vi, scale) + r);
+            node.reach = node.reach.max(reach_of(vi, extent) + r);
         };
         for (k, p) in upright.iter().enumerate() {
             put(p.pos, p.scale, p.yaw, p.data, [0, 0], k as u32);
@@ -309,7 +310,8 @@ struct Canopy {
 /// tables cut at this run's sun, and its uniform block with its default switches.
 fn canopy_data(ctx: &Ctx, world: &World, cfg: &Config) -> Canopy {
     let nvar = world.variants.len();
-    let tabs = parse_tables();
+    let pgmaps = world.scene.has_widths();
+    let tabs = if pgmaps { generated_crowns(world.variants) } else { parse_tables() };
     assert!(tabs.crowns.len() == nvar, "t5_canopy_tables.bin was made for another pack");
     let radius = world.scene.forest_radius;
     let is_tree = |v: usize| world.variants[v].kind == KIND_TREE;
@@ -320,7 +322,7 @@ fn canopy_data(ctx: &Ctx, world: &World, cfg: &Config) -> Canopy {
     // traced, the default, they are never read, and a small one stands in for them; the stand's
     // density maps, which the ground's sky light reads, keep their full size below)
     let traced_all = cfg.shadow == 2 && cfg.dist >= 2.0 * radius + 1000.0;
-    let full = if radius > 5000.0 { 8192 } else { 4096 };
+    let full = if pgmaps { 1024 } else if radius > 5000.0 { 8192 } else { 4096 };
     let n = if traced_all { 256 } else { full };
     let half = radius + 60.0;
     let origin = -half;
@@ -379,14 +381,14 @@ fn canopy_data(ctx: &Ctx, world: &World, cfg: &Config) -> Canopy {
     let mut dens0 = vec![[0.0f32; 4]; dn * dn];
     let mut dens1 = vec![[0.0f32; 4]; dn * dn];
     let (mut sum_top, mut sum_side) = (0.0f64, 0.0f64);
-    for p in &world.scene.upright()[..world.scene.trees] {
+    for (i, p) in world.scene.upright()[..world.scene.trees].iter().enumerate() {
         let v = variant_of(p.data);
         if !persistent(v) {
             continue;
         }
         let c = tabs.crowns[v];
-        let s2 = p.scale * p.scale;
-        let (a_top, a_side) = (c.a_top * s2, c.a_side * s2);
+        let width = world.scene.width_scale(i, p.scale);
+        let (a_top, a_side) = (c.a_top * width * width, c.a_side * width * p.scale);
         sum_top += a_top as f64;
         sum_side += a_side as f64;
         let ground = world.terrain.height_at(p.pos[0], p.pos[2]);
@@ -436,12 +438,17 @@ fn canopy_data(ctx: &Ctx, world: &World, cfg: &Config) -> Canopy {
         table.push(world.variants.get(v).map_or([0.0; 4], |x| [x.class(), x.impostor_trans[0], x.impostor_trans[1], x.impostor_trans[2]]));
     }
     let lit_offset = table.len();
-    let (nc, ns2, nv2, np) = (u32_at(GOLIT, 8), u32_at(GOLIT, 12), u32_at(GOLIT, 16), u32_at(GOLIT, 20));
-    let cover_axis = f32s(GOLIT, 24, nc);
-    let sun_axis = f32s(GOLIT, 24 + nc * 4, ns2);
-    let view_axis = f32s(GOLIT, 24 + (nc + ns2) * 4, nv2);
-    let az_axis = f32s(GOLIT, 24 + (nc + ns2 + nv2) * 4, np);
-    let lit = f32s(GOLIT, 24 + (nc + ns2 + nv2 + np) * 4, nc * ns2 * nv2 * np);
+    let (cover_axis, sun_axis, view_axis, az_axis, lit) = if pgmaps {
+        let horizon = std::f32::consts::FRAC_PI_2;
+        (vec![0.0, 1.0], vec![0.0, horizon], vec![0.0, horizon],
+         vec![0.0, std::f32::consts::PI], vec![1.0; 16])
+    } else {
+        let (nc, ns2, nv2, np) = (u32_at(GOLIT, 8), u32_at(GOLIT, 12), u32_at(GOLIT, 16), u32_at(GOLIT, 20));
+        (f32s(GOLIT, 24, nc), f32s(GOLIT, 24 + nc * 4, ns2),
+         f32s(GOLIT, 24 + (nc + ns2) * 4, nv2), f32s(GOLIT, 24 + (nc + ns2 + nv2) * 4, np),
+         f32s(GOLIT, 24 + (nc + ns2 + nv2 + np) * 4, nc * ns2 * nv2 * np))
+    };
+    let (nc, ns2, nv2, np) = (cover_axis.len(), sun_axis.len(), view_axis.len(), az_axis.len());
     let sun_zen_p = (mean_ratio * sun_zen.tan().min(50.0)).atan();
     let (li, lf) = axis(&sun_axis, sun_zen_p);
     for k in 0..8 {
@@ -521,7 +528,12 @@ pub struct Forest {
 impl Forest {
     fn new(ctx: &Ctx, world: &World) -> Self {
         let d = &ctx.device;
-        let cfg = Config::from_page();
+        let mut cfg = Config::from_page();
+        if world.scene.has_widths() {
+            // Trace actual stems. Inventory closure supplies the ground's diffuse canopy shade.
+            cfg.gnd = 0;
+            cfg.ns = cfg.ns.min(4);
+        }
         web_sys::console::log_1(&format!("forest: {cfg:?}").into());
         assert!(world.variants.len() <= MAX_VARIANTS, "the forest's variant table holds {MAX_VARIANTS}");
         let mut facts: Vec<(String, f64)> = Vec::new();
@@ -708,7 +720,7 @@ impl Forest {
                     entry_point: Some(vs),
                     compilation_options: Default::default(),
                     buffers: &[
-                        Some(wgpu::VertexBufferLayout { array_stride: 24, step_mode: wgpu::VertexStepMode::Instance, attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Uint32, 2 => Uint32, 3 => Snorm16x2] }),
+                        Some(wgpu::VertexBufferLayout { array_stride: 32, step_mode: wgpu::VertexStepMode::Instance, attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Uint32, 2 => Uint32, 3 => Snorm16x2, 5 => Float32x2] }),
                         Some(wgpu::VertexBufferLayout { array_stride: 4, step_mode: wgpu::VertexStepMode::Instance, attributes: &wgpu::vertex_attr_array![4 => Uint32] }),
                     ],
                 },
@@ -751,12 +763,16 @@ impl Forest {
             for i in 0..n {
                 let k = j * n + i;
                 let (il, ir, jd, ju) = (i.saturating_sub(1), (i + 1).min(n - 1), j.saturating_sub(1), (j + 1).min(n - 1));
-                let dx = (terrain.heights[j * n + ir] - terrain.heights[j * n + il]) / (terrain.xs[ir] - terrain.xs[il]).max(1e-3);
-                let dz = (terrain.heights[ju * n + i] - terrain.heights[jd * n + i]) / (terrain.xs[ju] - terrain.xs[jd]).max(1e-3);
+                let elevation = |index| {
+                    let height: f32 = terrain.heights[index];
+                    if height.is_finite() { height } else if terrain.heights[k].is_finite() { terrain.heights[k] } else { 0.0 }
+                };
+                let dx = (elevation(j * n + ir) - elevation(j * n + il)) / (terrain.xs[ir] - terrain.xs[il]).max(1e-3);
+                let dz = (elevation(ju * n + i) - elevation(jd * n + i)) / (terrain.xs[ju] - terrain.xs[jd]).max(1e-3);
                 let nv = Vec3::new(-dx, 1.0, -dz).normalize();
                 let q8 = |v: f32| (v.clamp(-1.0, 1.0) * 127.0).round() as i8 as u8;
                 nrm[k * 4..k * 4 + 4].copy_from_slice(&[q8(nv.x), q8(nv.y), q8(nv.z), q8(terrain.bank[k] as f32 / 255.0)]);
-                hd[k * 2] = terrain.heights[k];
+                hd[k * 2] = elevation(k);
                 hd[k * 2 + 1] = terrain.depth[k];
             }
         }
@@ -870,7 +886,7 @@ impl Forest {
             hand: [hand, xf, quant[0], quant[1]],
             // (t5_near.rs Settings: blue-noise leaves, the desktop's per-frame dissolve, the occlusion borrowed from the bake)
             lod: [cfg.lod, cfg.band, 0.0, 0.5],
-            mode: [3, 1, 1 | 4, 0],
+            mode: [3, 1, 1 | 4, u32::from(world.scene.has_widths())],
             shadow: [cfg.dist, cfg.fade, cfg.gnd as f32, cfg.shadow as f32],
             thin: [if cfg.thin { 1.0 } else { 0.0 }, cfg.d0, cfg.d1, 0.0],
         };

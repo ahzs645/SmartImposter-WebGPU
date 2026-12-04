@@ -117,8 +117,36 @@ impl Config {
 
 // ------------------------------------------------------------------------------ the tables
 
+// The benchmark fits these tables to its demo plants. The PGMaps build uses
+// the dimensions of its own generated plants and excludes both baked tables.
+#[cfg(not(feature = "pgmaps"))]
 pub(crate) const TABLES: &[u8] = include_bytes!("t5_canopy_tables.bin");
+#[cfg(not(feature = "pgmaps"))]
 pub(crate) const GOLIT: &[u8] = include_bytes!("t5_canopy_golit.bin");
+#[cfg(feature = "pgmaps")]
+pub(crate) const TABLES: &[u8] = &[];
+#[cfg(feature = "pgmaps")]
+pub(crate) const GOLIT: &[u8] = &[];
+
+pub(crate) fn generated_crowns(variants: &[crate::pack::Variant]) -> CrownTables {
+    let crowns = variants.iter().map(|plant| {
+        let r = (0.5 * (plant.bmax.x - plant.bmin.x).max(plant.bmax.z - plant.bmin.z)).max(0.01);
+        let b = (plant.height * 0.34).max(0.01);
+        Crown {
+            a_top: std::f32::consts::PI * r * r * 0.6,
+            a_side: std::f32::consts::PI * r * b * 0.6,
+            h: plant.height - b,
+            b, r,
+            sigma: 1.2 / b,
+        }
+    }).collect();
+    CrownTables {
+        crowns, nv: 2, ns: 2, na: 2,
+        sun_zen: vec![0.0, std::f32::consts::FRAC_PI_2],
+        view: vec![vec![0.0; 8]; variants.len()],
+        direct: vec![vec![0.0; 32]; variants.len()],
+    }
+}
 
 pub(crate) fn f32s(b: &[u8], o: usize, n: usize) -> Vec<f32> {
     b[o..o + n * 4].chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect()
@@ -324,13 +352,13 @@ pub(crate) fn build_height(world: &World, crowns: &[Crown], n: usize, origin: f3
         }
     }
     let mut top = f32::MIN;
-    for p in &world.scene.upright()[..world.scene.trees] {
+    for (i, p) in world.scene.upright()[..world.scene.trees].iter().enumerate() {
         let v = variant_of(p.data);
         if !take(v) {
             continue;
         }
         let c = crowns[v];
-        let (r, b, hc) = (c.r * p.scale, c.b * p.scale, p.pos[1] + c.h * p.scale);
+        let (r, b, hc) = (c.r * world.scene.width_scale(i, p.scale), c.b * p.scale, p.pos[1] + c.h * p.scale);
         let sigma = c.sigma / p.scale * dense;
         let (gx, gz) = ((p.pos[0] - origin) / cell, (p.pos[2] - origin) / cell);
         if r < 0.75 * cell {

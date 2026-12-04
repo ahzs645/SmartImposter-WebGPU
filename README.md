@@ -1,5 +1,7 @@
 # SmartImposter WebGPU: millions of trees in a browser
 
+[PGMaps worker and interactive example](pgmaps/README.md)
+
 ![A river valley in the 4 million tree forest, drawn in the browser](showcase/views/river-valley.jpg)
 
 [SmartImposter](https://github.com/SamG-Coder/SmartImposter) is a Rust and Vulkan renderer that

@@ -66,6 +66,7 @@ fn band_fade(centre: f32, width: f32, d: f32) -> f32 {
 // The far field's own test (tf_far_core.wgsl in_far_field), judged from the scale its 8 byte
 // record holds: the nearer bands leave a tree to it exactly when it takes the tree.
 fn far_scale(s: f32) -> f32 {
+    if (fu.mode.w != 0u) { return s; }
     return fu.hand.z + clamp(floor((s - fu.hand.z) / fu.hand.w + 0.5), 0.0, 63.0) * fu.hand.w;
 }
 fn in_far_field(wpx: f32, seed: u32) -> bool {

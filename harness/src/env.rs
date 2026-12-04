@@ -37,11 +37,15 @@ impl Environment {
                 let k = j * n + i;
                 let (il, ir, jd, ju) = (i.saturating_sub(1), (i + 1).min(n - 1), j.saturating_sub(1), (j + 1).min(n - 1));
                 // (world.rs World::mesh)
-                let dx = (terrain.heights[j * n + ir] - terrain.heights[j * n + il]) / (terrain.xs[ir] - terrain.xs[il]).max(1e-3);
-                let dz = (terrain.heights[ju * n + i] - terrain.heights[jd * n + i]) / (terrain.xs[ju] - terrain.xs[jd]).max(1e-3);
+                let elevation = |index| {
+                    let height: f32 = terrain.heights[index];
+                    if height.is_finite() { height } else if terrain.heights[k].is_finite() { terrain.heights[k] } else { 0.0 }
+                };
+                let dx = (elevation(j * n + ir) - elevation(j * n + il)) / (terrain.xs[ir] - terrain.xs[il]).max(1e-3);
+                let dz = (elevation(ju * n + i) - elevation(jd * n + i)) / (terrain.xs[ju] - terrain.xs[jd]).max(1e-3);
                 let nrm = Vec3::new(-dx, 1.0, -dz).normalize();
                 let o = k * 20;
-                vb[o..o + 12].copy_from_slice(bytemuck::cast_slice(&[terrain.xs[i], terrain.heights[k], terrain.xs[j]]));
+                vb[o..o + 12].copy_from_slice(bytemuck::cast_slice(&[terrain.xs[i], elevation(k), terrain.xs[j]]));
                 let q = |v: f32| (v.clamp(-1.0, 1.0) * 127.0).round() as i8 as u8;
                 vb[o + 12..o + 16].copy_from_slice(&[q(nrm.x), q(nrm.y), q(nrm.z), q(terrain.bank[k] as f32 / 255.0)]);
                 vb[o + 16..o + 20].copy_from_slice(&terrain.depth[k].to_le_bytes());
@@ -63,7 +67,11 @@ impl Environment {
                     for i in ci..i1 {
                         let a = (j * n + i) as u32;
                         let (b, c) = (a + 1, a + n as u32);
-                        ib.extend_from_slice(&[a, c, b, b, c, c + 1]);
+                        for triangle in [[a, c, b], [b, c, c + 1]] {
+                            if triangle.iter().all(|&index| terrain.heights[index as usize].is_finite()) {
+                                ib.extend_from_slice(&triangle);
+                            }
+                        }
                     }
                 }
                 for j in cj..=j1 {
@@ -73,6 +81,7 @@ impl Environment {
                         hi = hi.max(terrain.heights[k] + terrain.depth[k]);
                     }
                 }
+                if first as usize == ib.len() { continue; }
                 chunks.push(Chunk { lo: Vec3::new(terrain.xs[ci], lo, terrain.xs[cj]), hi: Vec3::new(terrain.xs[i1], hi, terrain.xs[j1]), first, count: ib.len() as u32 - first });
             }
         }

@@ -64,3 +64,11 @@ fn cs_raster(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) 
         }
     }
 }
+
+@compute @workgroup_size(16, 8)
+fn cs_depth_from_texture(@builtin(global_invocation_id) id: vec3u) {
+    let size = vec2u(frame.size.xy);
+    if (id.x >= size.x || id.y >= size.y) { return; }
+    let depth = textureLoad(scene_depth, vec2i(id.xy), 0);
+    atomicStore(&depthbuf[id.y * size.x + id.x], bitcast<u32>(depth));
+}

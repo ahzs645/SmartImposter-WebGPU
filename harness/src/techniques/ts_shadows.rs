@@ -32,8 +32,8 @@ pub const ENTRY: Entry = Entry {
     create: |ctx, world| Box::new(Shadows::new(ctx, world)),
 };
 
-/// One plant on the GPU, 24 bytes: the baseline's record, read by the draw as a vertex buffer and
-/// by the trace as six words of a storage buffer.
+/// One plant as eight words, shared by the march and the trace. The appended dimensions are
+/// zero for benchmark packs, which use the original packed uniform scale.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub struct Instance {
@@ -43,6 +43,7 @@ pub struct Instance {
     pub data: u32,
     /// the up axis of a plant lying on a slope: x and z, snorm16 (0, 0 = upright)
     pub tilt: [i16; 2],
+    pub size: [f32; 2],
 }
 
 #[repr(C)]
@@ -222,9 +223,9 @@ impl Shadows {
         // ---- every plant of the scene, in the pack's order (the baseline's buffer)
         let (upright, tilted) = (world.scene.upright(), world.scene.tilted());
         let mut inst: Vec<Instance> = Vec::with_capacity(upright.len() + tilted.len());
-        inst.extend(upright.iter().map(|p| Instance { pos: p.pos, yaw_scale: pack_yaw_scale(p.yaw, p.scale), data: p.data, tilt: [0, 0] }));
+        inst.extend(upright.iter().map(|p| Instance { pos: p.pos, yaw_scale: pack_yaw_scale(p.yaw, p.scale), data: p.data, tilt: [0, 0], size: [0.0; 2] }));
         let q = |v: f32| (v.clamp(-1.0, 1.0) * 32767.0).round() as i16;
-        inst.extend(tilted.iter().map(|p| Instance { pos: p.pos, yaw_scale: pack_yaw_scale(p.yaw, p.scale), data: p.data, tilt: [q(p.up_x), q(p.up_z)] }));
+        inst.extend(tilted.iter().map(|p| Instance { pos: p.pos, yaw_scale: pack_yaw_scale(p.yaw, p.scale), data: p.data, tilt: [q(p.up_x), q(p.up_z)], size: [0.0; 2] }));
         debug_assert!(inst.iter().all(|i| variant_of(i.data) < world.variants.len()));
         let count = inst.len() as u32;
         let instances = ctx.buffer_with("shadows instances", wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::STORAGE, bytemuck::cast_slice(&inst));

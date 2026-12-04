@@ -485,6 +485,7 @@ pub struct Far {
     pub(crate) bind_draw: [wgpu::BindGroup; 3],
     bind_cull: wgpu::BindGroup,
     raster: wgpu::ComputePipeline,
+    depth_from_texture: wgpu::ComputePipeline,
     cull: Option<wgpu::ComputePipeline>,
     resolve: wgpu::RenderPipeline,
     hw_point: Option<wgpu::RenderPipeline>,
@@ -708,7 +709,9 @@ impl Far {
     /// The far field with its settings given as the `far=` parameter's text.
     pub(crate) fn with_text(ctx: &Ctx, world: &World, text: &str) -> Self {
         let query = page_query();
-        let cfg = Config::parse(text);
+        let mut cfg = Config::parse(text);
+        // Keep both dimensions and the exact centre used by the march at the handoff.
+        if world.scene.has_widths() { cfg.rec = 32; }
         let d = &ctx.device;
         let t_start = now();
         assert!(world.variants.len() <= MAX_VARIANTS);
@@ -800,7 +803,7 @@ impl Far {
         let order_ms = now() - t_order;
 
         // ---- the tiles' numbers, and the records
-        let far_dist = |t: &Upright| 2.0 * world.variants[(t.data & 0xFF) as usize].frame_half[0] * t.scale / (cfg.hand * (1.0 + cfg.xf) * pixel_angle);
+        let far_dist = |t: &Upright, extent: f32| 2.0 * world.variants[(t.data & 0xFF) as usize].frame_half[0] * extent / (cfg.hand * (1.0 + cfg.xf) * pixel_angle);
         for ti in tiles.iter_mut() {
             let (mut y0, mut y1, mut top, mut far_min, mut wmax) = (f32::MAX, f32::MIN, f32::MIN, f32::MAX, 0f32);
             for i in &order[ti.base as usize..(ti.base + ti.count) as usize] {
@@ -809,8 +812,9 @@ impl Far {
                 y0 = y0.min(t.pos[1]);
                 y1 = y1.max(t.pos[1]);
                 top = top.max(t.pos[1] + v.bmax.y * t.scale);
-                far_min = far_min.min(far_dist(t));
-                wmax = wmax.max(2.0 * v.frame_half[0].max(v.frame_half[1]) * t.scale);
+                let extent = t.scale.max(world.scene.width_scale(*i as usize, t.scale));
+                far_min = far_min.min(far_dist(t, extent));
+                wmax = wmax.max(2.0 * v.frame_half[0].max(v.frame_half[1]) * extent);
             }
             if ti.count > 0 {
                 ti.y0 = y0;
@@ -850,8 +854,13 @@ impl Far {
             let corner = [(k % side) as f32 * tile - half, (k / side) as f32 * tile - half];
             for r in 0..ti.count as usize {
                 let o = (ti.base as usize + r) * words;
-                let t = &trees[order[ti.base as usize + r] as usize];
+                let index = order[ti.base as usize + r] as usize;
+                let t = &trees[index];
                 match cfg.rec {
+                    32 => {
+                        rec[o..o + 6].copy_from_slice(bytemuck::cast_slice(std::slice::from_ref(t)));
+                        rec[o + 6] = world.scene.width_scale(index, t.scale).to_bits();
+                    }
                     24 => rec[o..o + 6].copy_from_slice(bytemuck::cast_slice(std::slice::from_ref(t))),
                     16 => {
                         rec[o] = t.pos[0].to_bits();
@@ -1028,6 +1037,10 @@ impl Far {
         let raster_module = ctx.shader("far raster", &format!("{head}{core}\n{}", include_str!("tf_far_compute.wgsl")));
         let pl_raster = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("far raster"), bind_group_layouts: &[Some(&layout0), Some(&layout_raster)], immediate_size: 0 });
         let raster = d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some("far raster"), layout: Some(&pl_raster), module: &raster_module, entry_point: Some("cs_raster"), compilation_options: Default::default(), cache: None });
+        let depth_from_texture = d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("far depth from texture"), layout: Some(&pl_raster), module: &raster_module,
+            entry_point: Some("cs_depth_from_texture"), compilation_options: Default::default(), cache: None,
+        });
         let cull = matches!(cfg.cull, Cull::Gpu | Cull::Hiz).then(|| {
             let module = ctx.shader("far cull", &format!("{head}{core}\n{}", include_str!("tf_far_cull.wgsl")));
             let pl = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("far cull"), bind_group_layouts: &[Some(&layout0), Some(&layout_cull)], immediate_size: 0 });
@@ -1156,6 +1169,7 @@ impl Far {
             bind_draw,
             bind_cull,
             raster,
+            depth_from_texture,
             cull,
             resolve,
             hw_point,
@@ -1532,6 +1546,18 @@ impl Technique for Far {
             pass.draw(0..3, 0..1);
         };
         let copy_depth = |enc: &mut wgpu::CommandEncoder| {
+            // Texture copies require rows padded to 256 bytes. Keep the fast copy on
+            // aligned widths and initialise the same compact buffer by compute otherwise.
+            if width * 4 % wgpu::COPY_BYTES_PER_ROW_ALIGNMENT != 0 {
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("far depth from texture"), timestamp_writes: ctx.timer.compute("far depth copy"),
+                });
+                pass.set_pipeline(&self.depth_from_texture);
+                pass.set_bind_group(0, &self.bind0, &[]);
+                pass.set_bind_group(1, &self.bind_raster[0], &[]);
+                pass.dispatch_workgroups(width.div_ceil(16), height.div_ceil(8), 1);
+                return;
+            }
             enc.copy_texture_to_buffer(
                 wgpu::TexelCopyTextureInfo { texture: &ctx.targets.depth, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::DepthOnly },
                 wgpu::TexelCopyBufferInfo { buffer: &self.depthbuf, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(width * 4), rows_per_image: Some(height) } },

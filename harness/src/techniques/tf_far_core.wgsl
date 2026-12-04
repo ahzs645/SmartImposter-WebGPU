@@ -69,6 +69,7 @@ struct Tree {
     yaw: f32,
     vid: u32,
     seed: u32,
+    width: f32,
 }
 
 // The look word of the 16 and 8 byte records: variant 6 bits, tint seed 13, scale 6, yaw 7.
@@ -83,8 +84,8 @@ fn unpack_look(w: u32, t: ptr<function, Tree>) {
 // their tile (8 and 4 bytes).
 fn load_record(tile: u32, i: u32) -> Tree {
     var t: Tree;
-    if (REC == 24u) {
-        let o = i * 6u;
+    if (REC >= 24u) {
+        let o = i * (REC / 4u);
         t.pos = vec3f(bitcast<f32>(records[o]), bitcast<f32>(records[o + 1u]), bitcast<f32>(records[o + 2u]));
         t.scale = bitcast<f32>(records[o + 3u]);
         t.yaw = bitcast<f32>(records[o + 4u]);
@@ -122,13 +123,15 @@ fn load_record(tile: u32, i: u32) -> Tree {
         t.yaw = (f32((w >> 24u) & 15u) + 0.5) * (2.0 * PI / 16.0);
         t.seed = max((((w >> 28u) & 3u) * 21u) | (((w >> 30u) * 42u) << 6u), 1u);
     }
+    t.width = t.scale;
+    if (REC == 32u) { t.width = bitcast<f32>(records[i * 8u + 6u]); }
     return t;
 }
 
 // The scale a record of this format holds for a plant of scale `s` (the nearer band's renderer
 // asks, so that both sides judge a tree's size from the same number).
 fn far_scale(s: f32) -> f32 {
-    if (REC == 24u) { return s; }
+    if (REC >= 24u) { return s; }
     let top = select(63.0, 7.0, REC == 4u);
     return far.quant.x + clamp(floor((s - far.quant.x) / far.quant.y + 0.5), 0.0, top) * far.quant.y;
 }
@@ -264,11 +267,14 @@ fn tree_view(t: Tree, rank: u32, count: u32, thin: bool) -> TreeView {
     let info = variants[t.vid];
     let cs = vec2f(cos(t.yaw), sin(t.yaw));
     v.cs = cs;
-    let rel = t.pos + to_world(cs, info.center_radius.xyz * t.scale) - frame.cam_pos.xyz;
+    let scale = vec3f(t.width, t.scale, t.width);
+    if (gap_hides(frame, t.pos, info.frame.x * t.width)) { return v; }
+    let extent = max(t.width, t.scale);
+    let rel = t.pos + to_world(cs, info.center_radius.xyz * scale) - frame.cam_pos.xyz;
     let dist = length(rel);
     v.rel = rel;
     v.dist = dist;
-    v.wpx = 2.0 * info.frame.x * t.scale / (dist * frame.cam_up.w);
+    v.wpx = 2.0 * info.frame.x * extent / (dist * frame.cam_up.w);
     v.is_far = in_far_field(v.wpx, t.seed);
     let cc = frame.view_proj * vec4f(rel, 1.0);
     if (cc.w <= 1.0) { return v; }
@@ -278,18 +284,18 @@ fn tree_view(t: Tree, rank: u32, count: u32, thin: bool) -> TreeView {
     v.prob = keep.prob;
     v.u = keep.u;
 
-    let vp = to_plant(cs, -rel / dist);
+    let vp = normalize(to_plant(cs, -rel) / scale);
     let b = frame_basis(vp);
     v.rv = b.r;
     v.uv = b.u;
-    let half = info.frame.xy * t.scale * sqrt(keep.area);
-    let rw = to_world(cs, b.r) * half.x;
-    let uw = to_world(cs, b.u) * half.y;
+    let half = info.frame.xy * sqrt(keep.area);
+    let rw = to_world(cs, b.r * scale) * half.x;
+    let uw = to_world(cs, b.u * scale) * half.y;
     v.rw = rw;
     v.uw = uw;
     let ca = frame.view_proj * vec4f(rel + rw, 1.0);
     let cb = frame.view_proj * vec4f(rel + uw, 1.0);
-    let ch = frame.view_proj * vec4f(-rel / dist * (info.center_radius.w * t.scale), 0.0);
+    let ch = frame.view_proj * vec4f(-rel / dist * (info.center_radius.w * extent), 0.0);
     v.c_px = clip_to_px(cc);
     let ex = clip_to_px(ca) - v.c_px;
     let ey = clip_to_px(cb) - v.c_px;
@@ -322,7 +328,7 @@ fn tree_view(t: Tree, rank: u32, count: u32, thin: bool) -> TreeView {
     v.base = base;
 
     // the desktop's level: 0.75 finer than the pixel's footprint, no finer than the atlas has
-    let texel = 2.0 * info.frame.x * t.scale / info.res.x;
+    let texel = 2.0 * info.frame.x * extent / info.res.x;
     v.lod = clamp(log2(max(dist * frame.cam_up.w / texel, 1e-6)) - 0.75, 0.0, info.atlas.w - 1.0);
     v.ok = true;
     return v;
@@ -462,7 +468,7 @@ fn colour_texel(t: Tree, v: TreeView, hit: Hit) -> vec3f {
     var tx: Texel;
     tx.albedo_ao = textureSampleLevel(atlas_albedo, atlas_sampler, at, layer, v.lod);
     let n = oct_decode(textureSampleLevel(atlas_normal, atlas_sampler, at, layer, v.lod).rg * 2.0 - 1.0);
-    tx.normal = normalize(to_world(v.cs, n));
+    tx.normal = normalize(to_world(v.cs, n / vec3f(t.width, t.scale, t.width)));
     tx.vis = textureSampleLevel(atlas_vis, atlas_sampler, at, layer, clamp(v.lod - 1.0, 0.0, max(info.atlas.w - 2.0, 0.0)));
     var look: PlantLook;
     look.seed = t.seed;
@@ -479,7 +485,7 @@ fn colour_mean(t: Tree, v: TreeView, hit: Hit) -> vec3f {
     let o = (v.vid * 144u + u32(hit.cell.y) * u32(info.atlas.z) + u32(hit.cell.x)) * 4u;
     var tx: Texel;
     tx.albedo_ao = tables[o];
-    tx.normal = normalize(to_world(v.cs, tables[o + 1u].xyz));
+    tx.normal = normalize(to_world(v.cs, tables[o + 1u].xyz / vec3f(t.width, t.scale, t.width)));
     tx.vis = tables[o + 2u];
     var look: PlantLook;
     look.seed = t.seed;

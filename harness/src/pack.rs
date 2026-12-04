@@ -216,7 +216,8 @@ impl Terrain {
 
     /// Height of the ground (the bed, under water) at (x, z), on the mesh's own triangles.
     pub fn height_at(&self, x: f32, z: f32) -> f32 {
-        self.interp(&self.heights, x, z)
+        let height = self.interp(&self.heights, x, z);
+        if height.is_finite() { height } else { 0.0 }
     }
 
     /// Height of the ground or, over water, of the water's surface.
@@ -269,6 +270,7 @@ pub struct Scene {
     /// radius of the grown forest (m)
     pub forest_radius: f32,
     pub far_res: usize,
+    widths: Option<Vec<f32>>,
 }
 
 const SCENE_HEADER: usize = 48;
@@ -276,22 +278,38 @@ const SCENE_HEADER: usize = 48;
 impl Scene {
     pub fn parse(bytes: Vec<u8>) -> Result<Self, String> {
         let b = &bytes;
-        if b.len() < SCENE_HEADER || &b[..4] != b"SISC" || u32_at(b, 4) != 1 {
-            return Err("scene: not a version 1 SISC file".into());
+        if b.len() < SCENE_HEADER || &b[..4] != b"SISC" || !matches!(u32_at(b, 4), 1 | 2) {
+            return Err("scene: unsupported SISC file".into());
         }
+        let has_widths = u32_at(b, 4) == 2;
         let (trees, upright, tilted) = (u32_at(b, 8) as usize, u32_at(b, 12) as usize, u32_at(b, 16) as usize);
         let forest_radius = f32_at(b, 20);
         if u32_at(b, 24) != 24 || u32_at(b, 28) != 32 {
             return Err("scene: unexpected record sizes".into());
         }
         let far_res = u32_at(b, 32) as usize;
-        if b.len() < SCENE_HEADER + upright * 24 + tilted * 32 + far_res * far_res * 4 {
-            return Err("scene file is truncated".into());
+        let width_offset = SCENE_HEADER + upright * 24 + tilted * 32 + far_res * far_res * 4;
+        if trees > upright || b.len() < width_offset + if has_widths { (upright + tilted) * 4 } else { 0 } {
+            return Err("scene file is truncated or has invalid counts".into());
+        }
+        let widths = has_widths.then(|| {
+            b[width_offset..width_offset + (upright + tilted) * 4]
+                .chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect::<Vec<_>>()
+        });
+        if widths.as_ref().is_some_and(|sizes| sizes.iter().any(|&s| !s.is_finite() || s <= 0.0)) {
+            return Err("scene: invalid horizontal scale".into());
         }
         if (b.as_ptr() as usize) % 4 != 0 {
             return Err("scene bytes are not 4-byte aligned".into());
         }
-        Ok(Scene { bytes, trees, upright, tilted, forest_radius, far_res })
+        Ok(Scene { bytes, trees, upright, tilted, forest_radius, far_res, widths })
+    }
+
+    /// PGMaps stores an independent horizontal scale after the common pack's mask.
+    pub fn has_widths(&self) -> bool { self.widths.is_some() }
+
+    pub fn width_scale(&self, index: usize, height_scale: f32) -> f32 {
+        self.widths.as_ref().map_or(height_scale, |values| values[index])
     }
 
     /// Every upright plant: the trees first (`..self.trees`), then shrubs and other small ones.

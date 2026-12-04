@@ -18,10 +18,23 @@ struct Frame {
     sun_dir: vec4f,      // xyz towards the sun, w = its intensity
     params: vec4f,       // x exposure, y haze (1 = clear day), z radius of the grown forest (m), w half the terrain's size (m)
     size: vec4f,         // xy the picture's size in pixels, zw one over it
-    counters: vec4u,     // x frame number, y frames the camera has stood still, z plants in the scene, w debug view (0 = the picture)
+    counters: vec4u,     // frame number, frames still, scene plants, debug view
+    viewing_gap: vec4f,  // x/z direction, half angle (radians), length (metres)
+    weather: vec4f,      // cloud share, snow on the ground, extinction per metre, wind m/s
+    style: vec4u,       // x: PGMaps scene
 }
 
 const PI: f32 = 3.14159265;
+
+fn gap_hides(frame: Frame, position: vec3f, reach: f32) -> bool {
+    if (frame.viewing_gap.w <= 0.0) { return false; }
+    let offset = position.xz - frame.cam_pos.xz;
+    let distance = length(offset);
+    if (distance > frame.viewing_gap.w) { return false; }
+    if (distance <= max(0.5, reach)) { return true; }
+    let limit = frame.viewing_gap.z + asin(clamp(reach / distance, 0.0, 1.0));
+    return dot(offset, frame.viewing_gap.xy) >= distance * cos(limit);
+}
 
 // ---------------------------------------------------------------- hashing / random
 fn pcg(v: u32) -> u32 {
@@ -125,6 +138,15 @@ fn sky_color(frame: Frame, d: vec3f) -> vec3f {
         c = mix(c, cloud, cover * 0.95);
     }
     if (dot(d, L) > 0.99995) { c += vec3f(60.0, 52.0, 40.0); }
+    if (frame.style.x != 0u) {
+        let haze_light = clamp(0.27 + 1.25 * L.y, 0.036, 1.0);
+        let clear = mix(horizon, zenith, pow(max(y, 0.0), 0.5));
+        let clouded = mix(vec3f(0.53, 0.61, 0.70), c, 0.4);
+        c = mix(clear, clouded, frame.weather.x) * haze_light;
+        if (dot(d, L) > 0.99995 && L.y > 0.0) {
+            c += vec3f(60.0, 52.0, 40.0) * (1.0 - frame.weather.x);
+        }
+    }
     return c;
 }
 
@@ -136,6 +158,10 @@ fn haze_color(frame: Frame, d: vec3f) -> vec3f {
 // Aerial perspective over a surface `t` metres away along `d`: every lit surface ends with this.
 fn apply_haze(frame: Frame, col: vec3f, d: vec3f, t: f32) -> vec3f {
     let beta = (vec3f(5.8e-6, 13.5e-6, 33.1e-6) + 2.0e-6) * frame.params.y;
+    if (frame.style.x != 0u) {
+        let transmittance = exp(-frame.weather.z * t);
+        return mix(sky_color(frame, normalize(vec3f(d.x, 0.045, d.z))), col, transmittance);
+    }
     let T = exp(-beta * t);
     return col * T + haze_color(frame, d) * (1.0 - T);
 }

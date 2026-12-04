@@ -215,14 +215,14 @@ fn arc(n: vec3f, v: vec3f) -> vec3f {
 // overlaps, and this is what makes it count once.
 struct Plant {
     pos: vec3f,
-    scale: f32,
+    scale: vec3f,
     rot: mat3x3f,
     data: u32,
 }
 
 // Plant `ti`'s record: where it stands and how it is turned (the G-buffer pass's own unpacking).
 fn plant(ti: u32) -> Plant {
-    let k = ti * 6u;
+    let k = ti * 8u;
     let packed = inst[k + 3u];
     let tilt_bits = inst[k + 5u];
     let yaw = f32(packed & 0xFFFFu) * (2.0 * PI / 65536.0);
@@ -241,7 +241,9 @@ fn plant(ti: u32) -> Plant {
     }
     var p: Plant;
     p.pos = vec3f(bitcast<f32>(inst[k]), bitcast<f32>(inst[k + 1u]), bitcast<f32>(inst[k + 2u]));
-    p.scale = f32(packed >> 16u) * (4.0 / 65535.0);
+    let scale = f32(packed >> 16u) * (4.0 / 65535.0);
+    let size = vec2f(bitcast<f32>(inst[k + 6u]), bitcast<f32>(inst[k + 7u]));
+    p.scale = select(vec3f(scale), size.xyx, size.x > 0.0);
     p.rot = mat3x3f(x_axis, y_axis, z_axis);
     p.data = inst[k + 4u];
     return p;
@@ -344,7 +346,7 @@ fn surface_distance(ti: u32, d: vec3f, random: bool) -> f32 {
     let t0 = max(max(max(tmn.x, tmn.y), tmn.z), 0.0);
     let t1 = min(min(tmx.x, tmx.y), tmx.z);
     if (t0 >= t1) { return -1.0; }
-    let texel = 2.0 * info.frame.x * p.scale / info.res.x;
+    let texel = 2.0 * info.frame.x * max(p.scale.x, p.scale.y) / info.res.x;
     let lod = clamp(log2(max(t0 * frame.cam_up.w / texel, 1e-6)) - 0.75, 0.0, info.atlas.w - 1.0);
     let fr = frames_around(-normalize(dp), info.atlas.z);
     var pick = 0;
@@ -370,6 +372,7 @@ fn tree_vis(ti: u32, o: vec3f, t_lo: f32, t_hi: f32) -> f32 {
     let scale = pl.scale;
     let rot = pl.rot;
     let info = variants[pl.data & 0xFFu];
+    if (gap_hides(frame, pos, (info.bmax.x - info.bmin.x) * scale.x * 0.5)) { return 1.0; }
     let L = frame.sun_dir.xyz;
     // plant space, not normalised: t is the world's
     let op = ((o - pos) * rot) / scale;
@@ -396,7 +399,7 @@ fn tree_vis(ti: u32, o: vec3f, t_lo: f32, t_hi: f32) -> f32 {
 
     // the atlas level: one finer than the pixel's footprint where the ray enters the box
     let dist = distance(o + L * t0, frame.cam_pos.xyz);
-    let texel = 2.0 * info.frame.x * scale / info.res.x;
+    let texel = 2.0 * info.frame.x * max(scale.x, scale.y) / info.res.x;
     let lod = clamp(log2(max(dist * frame.cam_up.w / texel, 1e-6)) - 1.0, 0.0, info.atlas.w - 1.0);
 
     // the three frames around the direction to the sun (pickFrame)
@@ -833,7 +836,7 @@ fn fs(@builtin(position) fc: vec4f) -> Lit {
         // ---- a plant's texel
         let ti = id - 1u;
         self_tree = id;
-        let data = inst[ti * 6u + 4u];
+        let data = inst[ti * 8u + 4u];
         let info = variants[data & 0xFFu];
         var tx: Texel;
         tx.albedo_ao = textureLoad(g_albedo, px, 0);

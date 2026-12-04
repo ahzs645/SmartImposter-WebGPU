@@ -37,8 +37,8 @@ fn arc(n: vec3f, v: vec3f) -> vec3f {
     return v * n.y + cross(a, v) + a * (dot(a, v) / (1.0 + n.y));
 }
 
-struct Placed { rot: mat3x3f, scale: f32 }
-fn place(packed: u32, tilt: vec2f) -> Placed {
+struct Placed { rot: mat3x3f, scale: vec3f }
+fn place(packed: u32, tilt: vec2f, size: vec2f) -> Placed {
     let yaw = f32(packed & 0xFFFFu) * (2.0 * PI / 65536.0);
     let scale = f32(packed >> 16u) * (4.0 / 65535.0);
     let c = cos(yaw);
@@ -52,7 +52,7 @@ fn place(packed: u32, tilt: vec2f) -> Placed {
         y_axis = n;
         z_axis = arc(n, z_axis);
     }
-    return Placed(mat3x3f(x_axis, y_axis, z_axis), scale);
+    return Placed(mat3x3f(x_axis, y_axis, z_axis), select(vec3f(scale), size.xyx, size.x > 0.0));
 }
 
 fn box_corner(vi: u32) -> vec3f {
@@ -75,12 +75,13 @@ struct PlantIn {
     @location(2) data: u32,
     @location(3) tilt: vec2f,
     @location(4) plant: u32,
+    @location(5) size: vec2f,
 }
 
 fn plant_out(p: PlantIn) -> VsOut {
     let vid = p.data & 0xFFu;
     let info = variants[vid];
-    let pl = place(p.packed, p.tilt);
+    let pl = place(p.packed, p.tilt, p.size);
     let cam = frame.cam_pos.xyz;
     let center_w = p.pos + pl.rot * (info.center_radius.xyz * pl.scale);
     let dist = distance(cam, center_w);
@@ -90,11 +91,11 @@ fn plant_out(p: PlantIn) -> VsOut {
     o.y_axis = pl.rot[1];
     o.z_axis = pl.rot[2];
     o.ids = vec3u(vid, p.data, p.plant);
-    var gone = false;
+    var gone = gap_hides(frame, p.pos, (info.bmax.x - info.bmin.x) * pl.scale.x * 0.5);
     // the far field's tree (its test, on the scale its record holds)
     if (info.bmax.w > 0.5) {
-        let wq = 2.0 * info.frame.x * far_scale(pl.scale) / (dist * frame.cam_up.w);
-        gone = in_far_field(wq, (p.data >> 8u) & 0x1FFFu);
+        let wq = 2.0 * info.frame.x * far_scale(max(pl.scale.x, pl.scale.y)) / (dist * frame.cam_up.w);
+        gone = gone || in_far_field(wq, (p.data >> 8u) & 0x1FFFu);
     }
     // the mesh's share of the plant's pixels (rt.glsl meshFade); all of them: no box
     var fade = 0.0;
@@ -107,7 +108,7 @@ fn plant_out(p: PlantIn) -> VsOut {
     if (fu.thin.x > 0.5 && info.bmax.w > 0.5) {
         gone = gone || rnd01(pcg(p.plant * 7919u + 5u)) >= 1.0 - smoothstep(fu.thin.y, fu.thin.z, dist);
     }
-    o.misc = vec4f(pl.scale, dist, fade, 0.0);
+    o.misc = vec4f(pl.scale.x, dist, fade, pl.scale.y);
     o.clip = vec4f(0.0, 0.0, 0.0, select(1.0, 0.0, gone));
     return o;
 }
@@ -122,7 +123,7 @@ fn vs_box(p: PlantIn) -> VsOut {
     let info = variants[o.ids.x];
     let q = mix(info.bmin.xyz, info.bmax.xyz, box_corner(p.vi));
     let rot = mat3x3f(o.x_axis, o.y_axis, o.z_axis);
-    o.clip = frame.view_proj * vec4f(p.pos + rot * (q * o.misc.x) - frame.cam_pos.xyz, 1.0);
+    o.clip = frame.view_proj * vec4f(p.pos + rot * (q * o.misc.xwx) - frame.cam_pos.xyz, 1.0);
     return o;
 }
 
@@ -134,11 +135,11 @@ fn vs_rect(p: PlantIn) -> VsOut {
         return o;
     }
     let info = variants[o.ids.x];
-    let scale = o.misc.x;
+    let scale = o.misc.xwx;
     let corner = vec2f(f32(p.vi & 1u), f32(p.vi >> 1u)) * 2.0 - 1.0;
-    let half = 0.5 * (info.bmax.xyz - info.bmin.xyz);
-    let mid = 0.5 * (info.bmax.xyz + info.bmin.xyz);
-    let to_cam = o.origin - mid;
+    let half = 0.5 * (info.bmax.xyz - info.bmin.xyz) * scale;
+    let mid = 0.5 * (info.bmax.xyz + info.bmin.xyz) * scale;
+    let to_cam = o.origin * scale - mid;
     let dist = length(to_cam);
     let v = to_cam / dist;
     let depth = dot(abs(v), half);
@@ -151,7 +152,7 @@ fn vs_rect(p: PlantIn) -> VsOut {
     let ext = vec2f(dot(abs(b.r), half), dot(abs(b.u), half)) * grow + vec2f(1.5 * frame.cam_up.w * dist);
     let q = mid + b.r * (corner.x * ext.x) + b.u * (corner.y * ext.y);
     let rot = mat3x3f(o.x_axis, o.y_axis, o.z_axis);
-    o.clip = frame.view_proj * vec4f(p.pos + rot * (q * scale) - frame.cam_pos.xyz, 1.0);
+    o.clip = frame.view_proj * vec4f(p.pos + rot * q - frame.cam_pos.xyz, 1.0);
     return o;
 }
 
@@ -287,7 +288,7 @@ fn fs(v: VsOut) -> MarchOut {
     let info = variants[v.ids.x];
     let px = vec2u(v.clip.xy);
     let plant = v.ids.z;
-    let scale = v.misc.x;
+    let scale = v.misc.xwx;
     let rot = mat3x3f(v.x_axis, v.y_axis, v.z_axis);
 
     let dir = normalize(ray_through(v.clip.xy + fu.jit.xy));
@@ -314,7 +315,7 @@ fn fs(v: VsOut) -> MarchOut {
     m.n = info.atlas.z;
     m.res = info.res.xy;
     m.uv_scale = info.atlas.xy;
-    let texel = 2.0 * info.frame.x * scale / m.res.x;
+    let texel = 2.0 * info.frame.x * max(scale.x, scale.y) / m.res.x;
     let lod_exact = log2(max(t0 * frame.cam_up.w / texel, 1e-6));
     m.lod = clamp(lod_exact + LOD_BIAS, 0.0, info.atlas.w - 1.0);
     m.march_lod = floor(m.lod + 0.5);
@@ -327,7 +328,7 @@ fn fs(v: VsOut) -> MarchOut {
     let auv = atlas_uv(m, cell, h.uv);
     var out: MarchOut;
     out.a = textureSampleLevel(atlas_albedo, atlas_sampler, auv, m.layer, m.lod);
-    out.n = vec4f(normalize(rot * oct_decode(textureSampleLevel(atlas_normal, atlas_sampler, auv, m.layer, m.lod).rg * 2.0 - 1.0)), 0.0);
+    out.n = vec4f(normalize(rot * (oct_decode(textureSampleLevel(atlas_normal, atlas_sampler, auv, m.layer, m.lod).rg * 2.0 - 1.0) / scale)), 0.0);
     out.v = textureSampleLevel(atlas_vis, atlas_sampler, auv, m.layer, clamp(m.lod - 1.0, 0.0, max(info.atlas.w - 2.0, 0.0)));
     out.id = vec2u(v.ids.y, KIND_IMPOSTOR | (BAND_MARCH << 4u));
     out.depth = depth_of(dir, h.t);

@@ -108,6 +108,7 @@ pub struct FrameInfo {
     /// the frustum's left, right, bottom, top and near planes in world space: a point p is inside
     /// when dot(plane.xyz, p) + plane.w >= 0 for all five (no far plane: the projection is infinite)
     pub planes: [Vec4; 5],
+    pub viewing_gap: [f32; 4],
 }
 
 impl FrameInfo {
@@ -141,7 +142,17 @@ impl FrameInfo {
             prev_view_proj_rel: prev.map_or(view_proj_rel, |p| p.view_proj_rel),
             prev_pos: prev.map_or(cam.pos, |p| p.cam.pos),
             planes,
+            viewing_gap: [0.0; 4],
         }
+    }
+
+    pub fn gap_hides(&self, position: Vec3, reach: f32) -> bool {
+        let [x, z, half, max_distance] = self.viewing_gap;
+        if max_distance <= 0.0 { return false; }
+        let offset = position - self.cam.pos;
+        let distance = offset.x.hypot(offset.z);
+        distance <= max_distance && (distance <= reach.max(0.5) ||
+            offset.x * x + offset.z * z >= distance * (half + (reach / distance).clamp(0.0, 1.0).asin()).cos())
     }
 
     /// Is the sphere at least partly inside the frustum?
@@ -174,6 +185,9 @@ pub struct FrameUniform {
     pub params: [f32; 4],
     pub size: [f32; 4],
     pub counters: [u32; 4],
+    pub viewing_gap: [f32; 4],
+    pub weather: [f32; 4],
+    pub style: [u32; 4],
 }
 
 impl FrameUniform {
@@ -191,6 +205,9 @@ impl FrameUniform {
             params: [light.exposure, light.haze, forest_radius, terrain_half],
             size: [width as f32, height as f32, 1.0 / width as f32, 1.0 / height as f32],
             counters: [f.index, f.still, plants, debug],
+            viewing_gap: [0.0; 4],
+            weather: [0.0; 4],
+            style: [0; 4],
         }
     }
 }

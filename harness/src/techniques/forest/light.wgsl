@@ -96,6 +96,24 @@ fn traced_share(t: f32) -> f32 {
 struct Lit {
     @location(0) colour: vec4f,
 }
+// PGMaps supplies classified ground. Noise adds material variation within a class.
+fn pgmaps_ground(world: vec3f, slope: f32, cover: f32, category: u32, age: f32) -> vec3f {
+    var soil = vec3f(0.13, 0.105, 0.068);
+    switch category {
+        case 1u: { soil = vec3f(0.105, 0.136, 0.051); }
+        case 2u: { soil = vec3f(0.085, 0.14, 0.039); }
+        case 3u: { soil = vec3f(0.135, 0.173, 0.052); }
+        case 4u: { soil = vec3f(0.21, 0.194, 0.173); }
+        case 6u: { soil = mix(vec3f(0.24, 0.15, 0.071), vec3f(0.11, 0.155, 0.049), age); }
+        case 7u: { soil = mix(vec3f(0.060, 0.046, 0.033), vec3f(0.135, 0.14, 0.055), age); }
+        case 8u: { soil = vec3f(0.265, 0.229, 0.179); } // road
+        default: {}
+    }
+    let texture = 0.8 + 0.29 * vnoise(world.xz * 0.55) + 0.11 * vnoise(world.xz * 4.7);
+    let snow = frame.weather.y * (1.0 - smoothstep(0.12, 0.52, slope)) * (1.0 - 0.76 * cover);
+    return mix(soil * texture, vec3f(0.69, 0.75, 0.79), snow);
+}
+
 
 @fragment
 fn fs(@builtin(position) fc: vec4f) -> Lit {
@@ -132,7 +150,18 @@ fn fs(@builtin(position) fc: vec4f) -> Lit {
         alb = mix(alb, vec3f(0.035, 0.065, 0.02), m.a);
         alb = mix(alb, vec3f(0.20, 0.19, 0.18), max(smoothstep(0.3, 0.55, slope), smoothstep(1250.0, 1450.0, alt)));
         alb = mix(alb, vec3f(0.85), smoothstep(1650.0, 1800.0, alt) * (1.0 - smoothstep(0.45, 0.75, slope)));
-        let cover = m.r;
+        var cover = m.r;
+        if (fu.mode.w != 0u) {
+            let size = vec2f(textureDimensions(far_mask));
+            let texel = vec2i(clamp((world.xz / (2.0 * frame.params.w) + 0.5) * size, vec2f(0.0), size - 1.0));
+            let material = textureLoad(far_mask, texel, 0);
+            let category = u32(round(material.g * 255.0));
+            if (gap_hides(frame, world, 0.0)) { cover = 0.0; }
+            alb = pgmaps_ground(world, slope, cover, category, material.b);
+            // Beyond the explicit stems the slope keeps the inventory's coarse canopy colour.
+            let distant = smoothstep(frame.params.z * 0.72, frame.params.z * 1.02, sqrt(r2));
+            alb = mix(alb, vec3f(0.028, 0.051, 0.023), distant * cover);
+        }
         let ndl = dot(n, L);
         let inside = r2 < frame.params.z * frame.params.z * 1.02;
         var sun = 1.0 - 0.8 * cover;
@@ -179,7 +208,13 @@ fn fs(@builtin(position) fc: vec4f) -> Lit {
             let F = 0.02 + 0.98 * pow(1.0 - cosv, 5.0);
             let deep = vec3f(0.02, 0.045, 0.05) * (E.g * max(L.y, 0.0) / PI + 0.2);
             let shallow = smoothstep(0.02, 0.6, g.water);
-            col = mix(col, mix(deep, sky_color(frame, reflect(d, up)), F), shallow);
+            var reflected_up = up;
+            if (fu.mode.w != 0u) {
+                let ripple = 0.009 * sqrt(frame.weather.w);
+                reflected_up = normalize(up + vec3f(ripple * (vnoise(world.xz * 1.1) - 0.5), 0.0,
+                    ripple * (vnoise(world.zx * 1.7) - 0.5)));
+            }
+            col = mix(col, mix(deep, sky_color(frame, reflect(d, reflected_up)), F), shallow);
             crown_share *= 1.0 - shallow;
         }
         col = mix(col, crown_col, crown_share);

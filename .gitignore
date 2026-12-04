@@ -5,3 +5,6 @@
 /harness/pkg/
 __pycache__/
 /site/
+/dist-pgmaps-worker/
+/node_modules/
+/dist-pgmaps-worker.stage/
