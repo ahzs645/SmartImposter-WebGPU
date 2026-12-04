@@ -151,16 +151,16 @@ fn fs(@builtin(position) fc: vec4f) -> Lit {
         alb = mix(alb, vec3f(0.20, 0.19, 0.18), max(smoothstep(0.3, 0.55, slope), smoothstep(1250.0, 1450.0, alt)));
         alb = mix(alb, vec3f(0.85), smoothstep(1650.0, 1800.0, alt) * (1.0 - smoothstep(0.45, 0.75, slope)));
         var cover = m.r;
+        var water = g.water;
         if (fu.mode.w != 0u) {
             let size = vec2f(textureDimensions(far_mask));
             let texel = vec2i(clamp((world.xz / (2.0 * frame.params.w) + 0.5) * size, vec2f(0.0), size - 1.0));
             let material = textureLoad(far_mask, texel, 0);
             let category = u32(round(material.g * 255.0));
-            if (gap_hides(frame, world, 0.0)) { cover = 0.0; }
+            cover = material.r;
+            if (category == 5u || category == 8u || gap_hides(frame, world, 0.0)) { cover = 0.0; }
+            if (category != 5u) { water = 0.0; }
             alb = pgmaps_ground(world, slope, cover, category, material.b);
-            // Beyond the explicit stems the slope keeps the inventory's coarse canopy colour.
-            let distant = smoothstep(frame.params.z * 0.72, frame.params.z * 1.02, sqrt(r2));
-            alb = mix(alb, vec3f(0.028, 0.051, 0.023), distant * cover);
         }
         let ndl = dot(n, L);
         let inside = r2 < frame.params.z * frame.params.z * 1.02;
@@ -202,12 +202,21 @@ fn fs(@builtin(position) fc: vec4f) -> Lit {
         let sky_up = vec3f(0.13, 0.20, 0.36);
         let ground = vec3f(0.05, 0.06, 0.035);
         var col = alb / PI * E * max(ndl, 0.0) * sh + alb * mix(ground, sky_up, n.y * 0.5 + 0.5) * ao;
-        if (g.water > 0.02) {
+        if (fu.mode.w != 0u && cover > 0.0) {
+            // Inventory closure covers more of the view when the eye grazes the crown tops.
+            // Individual impostors still provide depth and the silhouette of the skyline.
+            let grazing = clamp(abs(dot(n, d)), 0.17, 1.0);
+            crown_share = smoothstep(380.0, 1100.0, t) * (1.0 - pow(1.0 - cover, 1.0 / grazing));
+            let texture = 0.62 + 0.54 * vnoise(world.xz * 0.31) + 0.24 * vnoise(world.xz * 0.095);
+            let canopy = mix(vec3f(0.037, 0.064, 0.019) * texture, vec3f(0.29, 0.37, 0.31), 0.43 * frame.weather.y);
+            crown_col = canopy * (sky_up + E / PI * (0.23 + 0.77 * max(ndl, 0.0)));
+        }
+        if (water > 0.02) {
             let up = vec3f(0.0, 1.0, 0.0);
             let cosv = max(dot(-d, up), 0.0);
             let F = 0.02 + 0.98 * pow(1.0 - cosv, 5.0);
             let deep = vec3f(0.02, 0.045, 0.05) * (E.g * max(L.y, 0.0) / PI + 0.2);
-            let shallow = smoothstep(0.02, 0.6, g.water);
+            let shallow = smoothstep(0.02, 0.6, water);
             var reflected_up = up;
             if (fu.mode.w != 0u) {
                 let ripple = 0.009 * sqrt(frame.weather.w);

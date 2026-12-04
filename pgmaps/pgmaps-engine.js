@@ -3,12 +3,12 @@ import { encodeForest, prepareScene } from './scene.mjs'
 
 const ENGINE = 'smartimposter'
 const CAPABILITIES = ['packed-arrays', 'packed-arrays-v2', 'stand-components-v1', 'stand-fields-v1',
-  'live-tree-tiles-v1', 'viewing-gap-v1', 'render-options-v1']
+  'live-tree-tiles-v1', 'tree-tile-route-v1', 'viewing-gap-v1', 'render-options-v1']
 const TECHNIQUE = 'forest'
 const MAX_PIXELS = 1_300_000
 const SETTLE_SAMPLES = 16
 const clamp = (x, a, b) => Math.min(b, Math.max(a, x))
-const rgba = (name) => new URL('assets/' + name, import.meta.url)
+const assetUrl = (name) => new URL('assets/' + name, import.meta.url)
 const send = (type, data = {}, transfer = []) => self.postMessage({ type, engine: ENGINE, ...data }, transfer)
 const trace = (stage, detail) => send('pgmaps-engine-trace', { stage, detail })
 
@@ -19,12 +19,14 @@ async function checkedFetch(resource) {
 }
 
 async function loadAssets(harness) {
-  const asset = await (await checkedFetch(rgba('manifest.json'))).json()
+  const asset = await (await checkedFetch(assetUrl('manifest.json'))).json()
   const load = async (name) => {
-    const bytes = new Uint8Array(await (await checkedFetch(rgba(name + '.br'))).arrayBuffer())
+    const bytes = new Uint8Array(await (await checkedFetch(assetUrl(name + '.br'))).arrayBuffer())
     const length = asset.files[name]
     // Servers that infer Content-Encoding from the extension hand fetch the already decoded bytes.
-    const magic = name.startsWith('atlas_') ? 'SIAT' : name.startsWith('near_') ? 'SINR' : 'SIPL'
+    const magic = {
+      atlas: 'SIAT', near: 'SINR', plants: 'SIPL', spray: 'SISP',
+    }[name.split(/[_.]/)[0]]
     if (bytes.length === length && String.fromCharCode(...bytes.subarray(0, 4)) === magic) return bytes
     try {
       return unbrotli(bytes, length)
@@ -35,6 +37,7 @@ async function loadAssets(harness) {
   harness.load_plants(await load('plants.bin'), TECHNIQUE)
   const flatMaterial = Uint8Array.of(83, 73, 84, 88, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
   globalThis.siFiles = new Map()
+  if (asset.files['spray.bin']) globalThis.siFiles.set('packs/pgmaps/spray.bin', await load('spray.bin'))
   // Two variants at a time keep the browser from holding every decompressed atlas on the JS heap.
   for (let group = 0; group < asset.variants.length; group += 2) {
     await Promise.all(asset.variants.slice(group, group + 2).map(async (variant, offset) => {
@@ -141,13 +144,24 @@ async function draw(now) {
       trace('prepared scene', { stems: bufferedForest.count })
     }
 
-    const batch = pendingTiles?.generation === scene.scene.liveTreeTiles?.generation ? pendingTiles : null
+    let batch = pendingTiles?.generation === scene.scene.liveTreeTiles?.generation ? pendingTiles : null
     pendingTiles = null
     if (batch) {
-      tiles = applyTiles(batch)
-      bufferedForest = encodeForest(scene, tiles)
-      if (resize || newScene) harness.load_scene(bufferedForest.bytes)
-      else harness.update_forest(bufferedForest.bytes)
+      const next = applyTiles(batch)
+      let forest
+      try {
+        forest = encodeForest(scene, next)
+      } catch (error) {
+        if (!(error instanceof RangeError)) throw error
+        send('pgmaps-tree-tiles-applied', { generation: batch.generation, error: error.message })
+        batch = null
+      }
+      if (forest) {
+        if (resize || newScene) harness.load_scene(forest.bytes)
+        else harness.update_forest(forest.bytes)
+        tiles = next
+        bufferedForest = forest
+      }
     }
     if (resize) {
       canvas.width = shape.width
@@ -192,7 +206,8 @@ async function draw(now) {
       send('pgmaps-engine-stats', {
         drawn: stats['instances marched'], total: bufferedForest.count, detailed: bufferedForest.detailed,
         treeTiles: { count: tiles.size }, meshes: stats['mesh plants'], march: stats['instances marched'],
-        far: stats['far items drawn (64 records each)'], gpuMs, frameMs: frameTime / frames,
+        far: stats['far items drawn (64 records each)'], farRecords: stats['far records'],
+        gpuMs, frameMs: frameTime / frames,
         sun: lighting.sun, version: asset.version,
       })
       frames = frameTime = 0

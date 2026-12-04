@@ -2,7 +2,10 @@
 // Compile the renderer's binary inputs without retaining duplicate arrays or changing the source scene.
 const FIELDS = ['x', 'y', 'z', 'species', 'height', 'crownWidth', 'tone']
 const MAX_COARSE_GRID = 240
+const CORRIDOR_METRES = 480
+const MAX_CORRIDOR_CELLS = 96_000
 const MAX_STEMS = 500_000
+const WATER_BANK_METRES = 4
 const METRES_PER_DEGREE = 111_320
 
 function numbers(value) {
@@ -133,7 +136,7 @@ function terrainOf(scene, grids) {
   const heights = new Float32Array(bytes.buffer, 32 + size * 4, count)
   const water = new Float32Array(bytes.buffer, heights.byteOffset + count * 4, count)
   const banks = new Uint8Array(bytes.buffer, water.byteOffset + count * 4, count)
-  const coverage = (east, north) => {
+  const sourceHeight = (east, north) => {
     for (const grid of grids) {
       const h = sample(grid, east, north)
       if (finite(h)) return h
@@ -141,15 +144,32 @@ function terrainOf(scene, grids) {
     return NaN
   }
   for (let i = 0; i < size; i++) view.setFloat32(32 + i * 4, axes[i], true)
-  for (let j = 0; j < size; j++) for (let i = 0; i < size; i++) heights[j * size + i] = coverage(axes[i], -axes[j])
+  for (let j = 0; j < size; j++) for (let i = 0; i < size; i++) heights[j * size + i] = sourceHeight(axes[i], -axes[j])
   paint(axes, scene.water ?? [], (index, polygon) => {
     if (!finite(heights[index]) || !finite(polygon.elevationMeters)) return
     const surface = polygon.elevationMeters
+    // A polygon sampled at its lowest bank can include steep land. Limit bed
+    // adjustment so a generalized water boundary cannot carve that terrain away.
+    if (heights[index] - surface > WATER_BANK_METRES) return
     heights[index] = Math.min(heights[index], surface - 0.4)
     water[index] = surface - heights[index]
     banks[index] = 255
   })
-  return { bytes, half, coverage }
+  return {
+    bytes, half,
+    coverage(east, north) {
+      const south = -north
+      if (Math.max(Math.abs(east), Math.abs(south)) > half) return NaN
+      const i = clamp(lowerBound(axes, east) - 1, 0, size - 2)
+      const j = clamp(lowerBound(axes, south) - 1, 0, size - 2)
+      const u = (east - axes[i]) / (axes[i + 1] - axes[i])
+      const v = (south - axes[j]) / (axes[j + 1] - axes[j])
+      const top = j * size + i, bottom = top + size
+      const ne = heights[top + 1], sw = heights[bottom]
+      if (u + v <= 1) return heights[top] * (1 - u - v) + ne * u + sw * v
+      return heights[bottom + 1] * (u + v - 1) + sw * (1 - u) + ne * (1 - v)
+    },
+  }
 }
 
 function maskOf(scene, grids, half) {
@@ -216,42 +236,75 @@ function treesOf(table, byName, origin, terrain) {
   return stems
 }
 
+// A fixed set of denser fallback tiles around the route, independent of the current eye.
+function routeTiles(route, size, half) {
+  const tiles = new Map()
+  const reach = CORRIDOR_METRES + size / Math.SQRT2
+  const first = Math.floor(-half / size), last = Math.ceil(half / size) - 1
+  for (let i = 1; i < route.length; i++) {
+    const [x, y] = route[i - 1], [endX, endY] = route[i]
+    const dx = endX - x, dy = endY - y
+    const lengthSquared = dx * dx + dy * dy || 1
+    const west = Math.max(first, Math.floor((Math.min(x, endX) - reach) / size))
+    const east = Math.min(last, Math.floor((Math.max(x, endX) + reach) / size))
+    const south = Math.max(first, Math.floor((Math.min(y, endY) - reach) / size))
+    const north = Math.min(last, Math.floor((Math.max(y, endY) + reach) / size))
+    for (let row = south; row <= north; row++) for (let col = west; col <= east; col++) {
+      const rx = (col + 0.5) * size - x, ry = (row + 0.5) * size - y
+      const along = clamp((rx * dx + ry * dy) / lengthSquared, 0, 1)
+      if (Math.hypot(rx - along * dx, ry - along * dy) <= reach) tiles.set(col + '/' + row, [col, row])
+    }
+  }
+  return tiles
+}
+
 function coarseForest(scene, grids, terrain, mask, byName) {
   const { half } = terrain
   const step = Math.max(14, Math.ceil(2 * half / MAX_COARSE_GRID))
   const trees = []
   const xOrigin = scene.origin.lng * METRES_PER_DEGREE * Math.cos(scene.origin.lat * Math.PI / 180)
   const yOrigin = scene.origin.lat * METRES_PER_DEGREE
-  const startX = Math.ceil((xOrigin - half) / step), startY = Math.ceil((yOrigin - half) / step)
   const radius = scene.liveTreeTiles ? 0 : (scene.treeRadiusMeters ?? 0)
   const spacing = scene.liveTreeTiles?.size ?? 256
-  for (let row = startY; row * step - yOrigin < half - step; row++) {
-    for (let col = startX; col * step - xOrigin < half - step; col++) {
-      const x = (col + 0.16 + 0.68 * random(col, row, 13)) * step - xOrigin
-      const y = (row + 0.16 + 0.68 * random(col, row, 83)) * step - yOrigin
-      if (Math.hypot(x, y) < radius) continue
-      const k = maskIndex(mask, x, y), closure = mask.data[k] / 255, cover = mask.data[k + 1]
-      if (cover === 5 || cover === 8 || closure <= 0.01 || random(col, row, 941) > Math.sqrt(closure)) continue
-      const z = terrain.coverage(x, y)
-      if (!finite(z)) continue
-      let record
-      for (const grid of grids) {
-        const index = indexAt(grid, x, y)
-        if (!finite(grid.heights[index])) continue
-        record = grid.records[grid.cells[index]]
-        break
+  const nearby = routeTiles(scene.liveTreeTiles?.route ?? [], spacing, half)
+  const place = (stride, west, south, east, north, inCorridor) => {
+    const startX = Math.floor((xOrigin + west) / stride), startY = Math.floor((yOrigin + south) / stride)
+    for (let row = startY; row * stride - yOrigin < north; row++) {
+      for (let col = startX; col * stride - xOrigin < east; col++) {
+        const x = (col + 0.16 + 0.68 * random(col, row, 13)) * stride - xOrigin
+        const y = (row + 0.16 + 0.68 * random(col, row, 83)) * stride - yOrigin
+        if (x < west || x >= east || y < south || y >= north) continue
+        const tile = Math.floor(x / spacing) + '/' + Math.floor(y / spacing)
+        if (nearby.has(tile) !== inCorridor) continue
+        if (Math.hypot(x, y) < radius) continue
+        const k = maskIndex(mask, x, y), closure = mask.data[k] / 255, cover = mask.data[k + 1]
+        if (cover === 5 || cover === 8 || closure <= 0.01 || random(col, row, 941) > Math.sqrt(closure)) continue
+        const z = terrain.coverage(x, y)
+        if (!finite(z)) continue
+        let record
+        for (const grid of grids) {
+          const index = indexAt(grid, x, y)
+          if (!finite(grid.heights[index])) continue
+          record = grid.records[grid.cells[index]]
+          break
+        }
+        let seed = random(col, row, 1591)
+        const component = record?.species.find(({ share }) => (seed -= share) <= 0)
+        const species = component?.species ?? (random(col, row, 1319) < 0.65 ? 'spruce' : 'pine')
+        const height = (component?.heightMeters ?? record?.heightMeters ?? 17) * (0.85 + 0.3 * random(col, row, 554))
+        const variant = speciesDrawing(byName, species, height < 7 ? 1 : 0)
+        if (!variant || height <= 0) continue
+        const ratio = scene.species?.[species]?.crownRatio ?? 0.35
+        const width = height * ratio
+        trees.push({ x, y, z, height, width, variant, yaw: treeYaw(x, y, scene.origin), tone: seed, tile })
       }
-      let seed = random(col, row, 1591)
-      const component = record?.species.find(({ share }) => (seed -= share) <= 0)
-      const species = component?.species ?? (random(col, row, 1319) < 0.65 ? 'spruce' : 'pine')
-      const height = (component?.heightMeters ?? record?.heightMeters ?? 17) * (0.85 + 0.3 * random(col, row, 554))
-      const variant = speciesDrawing(byName, species, height < 7 ? 1 : 0)
-      if (!variant || height <= 0) continue
-      const ratio = scene.species?.[species]?.crownRatio ?? 0.35
-      const width = height * ratio
-      const tile = Math.floor(x / spacing) + '/' + Math.floor(y / spacing)
-      trees.push({ x, y, z, height, width, variant, yaw: treeYaw(x, y, scene.origin), tone: seed, tile })
     }
+  }
+  place(step, -half, -half, half, half, false)
+  const denseStep = Math.min(step, Math.max(10, Math.ceil(spacing * Math.sqrt(nearby.size / MAX_CORRIDOR_CELLS))))
+  for (const [col, row] of nearby.values()) {
+    place(denseStep, Math.max(-half, col * spacing), Math.max(-half, row * spacing),
+      Math.min(half, (col + 1) * spacing), Math.min(half, (row + 1) * spacing), true)
   }
   return trees
 }
@@ -278,7 +331,7 @@ export function encodeForest(prepared, tiles = new Map()) {
   const { mask, terrain, coarse, detailed } = prepared
   const trees = detailed.concat(coarse.filter((stem) => !tiles.has(stem.tile)))
   for (const stems of tiles.values()) for (const stem of stems) trees.push(stem)
-  if (trees.length > MAX_STEMS) throw new Error('This preview exceeds the 500,000-stem worker budget.')
+  if (trees.length > MAX_STEMS) throw new RangeError('This preview exceeds the 500,000-stem worker budget.')
   const count = trees.length
   const { bytes, view } = block('SISC', 48 + count * 28 + mask.data.length, 2)
   view.setUint32(8, count, true)

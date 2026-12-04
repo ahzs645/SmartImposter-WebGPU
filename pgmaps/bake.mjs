@@ -33,7 +33,7 @@ function octahedral(normal) {
 }
 
 function shape(model) {
-  const { id, positions, normals, bark, indices } = model
+  const { id, positions, normals, bark, indices, uvs } = model
   if (!/^\w+$/.test(id) || positions.length !== normals.length || positions.length !== bark.length * 3) {
     throw new Error('Invalid generated mesh for ' + id)
   }
@@ -53,7 +53,7 @@ function shape(model) {
   const centre = lo.map((v, i) => (v + hi[i]) * 0.5)
   const radius = Math.hypot(...hi.map((v, i) => v - centre[i]))
   return {
-    id, bark, indices, height, width, points, directions, lo, hi, centre, radius,
+    id, bark, indices, uvs, height, width, points, directions, lo, hi, centre, radius,
     frame: radius * 1.014,
     foliage: model.palette.foliage.map(linear),
     wood: model.palette.bark.map(linear),
@@ -87,7 +87,9 @@ function nearMesh(p) {
   for (const [i, point] of p.points.entries()) {
     const at = 136 + 24 * i
     floats(result, at, point)
-    result.set([...octahedral(p.directions[i]), p.bark[i] ? 0 : 128 | (i & 63), 255], at + 12)
+    const material = p.bark[i] ? Math.round(p.bark[i] * 63) : 128 | (i & 63)
+    result.set([...octahedral(p.directions[i]), material, 255], at + 12)
+    floats(result, at + 16, p.uvs ? p.uvs.slice(i * 2, i * 2 + 2) : [-1, -1])
   }
   uints(result, 136 + 24 * p.points.length, p.indices)
   return result
@@ -95,44 +97,60 @@ function nearMesh(p) {
 
 // [sRGB-like sqrt(albedo), ambient occlusion, oct normal, signed depth, coverage].
 const PIXEL = 8
-function views(p) {
-  const size = SIDE * RESOLUTION
+function views(p, spray) {
+  const resolution = p.uvs ? RESOLUTION * 2 : RESOLUTION
+  const size = SIDE * resolution
   const channel = new Uint8Array(size ** 2 * PIXEL)
   const depth = new Float32Array(size ** 2).fill(-Infinity)
   const encodeTone = (rgb, light) => rgb.map((v) => byte(Math.sqrt(v * light)))
-  const leaf = encodeTone(p.foliage, 1), wood = encodeTone(p.wood, 1)
+  const paintColours = Array.from({ length: 64 }, (_, index) => {
+    const woody = index / 63
+    return p.foliage.map((value, k) => value * (1 - woody) + p.wood[k] * woody)
+  })
   const normal = p.directions.map(octahedral)
   const points = p.points.map((v) => v.map((n, i) => n - p.centre[i]))
-  const scale = RESOLUTION / (2 * p.frame)
+  const scale = resolution / (2 * p.frame)
   for (let fy = 0; fy < SIDE; fy++) for (let fx = 0; fx < SIDE; fx++) {
     const x = (fx + fy) / (SIDE - 1) - 1
     const z = (fx - fy) / (SIDE - 1)
     const dir = unit([x, 1 - Math.abs(x) - Math.abs(z), z])
     const right = unit(cross(Math.abs(dir[1]) > 0.999 ? [0, 0, -1] : [0, 1, 0], dir))
     const up = cross(dir, right)
-    const projected = points.map((v) => [RESOLUTION / 2 + dot(v, right) * scale, RESOLUTION / 2 + dot(v, up) * scale, dot(v, dir) / p.radius])
+    const projected = points.map((v) => [resolution / 2 + dot(v, right) * scale, resolution / 2 + dot(v, up) * scale, dot(v, dir) / p.radius])
     for (let i = 0; i < p.indices.length; i += 3) {
       const a = projected[p.indices[i]], b = projected[p.indices[i + 1]], c = projected[p.indices[i + 2]]
       const ax = b[0] - a[0], ay = b[1] - a[1], bx = c[0] - a[0], by = c[1] - a[1]
       const area = ax * by - ay * bx
       if (Math.abs(area) < 1e-8) continue
-      const left = Math.max(0, Math.floor(Math.min(a[0], b[0], c[0]))), right = Math.min(RESOLUTION - 1, Math.ceil(Math.max(a[0], b[0], c[0])))
-      const low = Math.max(0, Math.floor(Math.min(a[1], b[1], c[1]))), high = Math.min(RESOLUTION - 1, Math.ceil(Math.max(a[1], b[1], c[1])))
+      const left = Math.max(0, Math.floor(Math.min(a[0], b[0], c[0]))), right = Math.min(resolution - 1, Math.ceil(Math.max(a[0], b[0], c[0])))
+      const low = Math.max(0, Math.floor(Math.min(a[1], b[1], c[1]))), high = Math.min(resolution - 1, Math.ceil(Math.max(a[1], b[1], c[1])))
       const vertex = p.indices[i]
-      const paint = p.bark[vertex] ? wood : leaf
+      const colour = paintColours[Math.round(p.bark[vertex] * 63)]
+      const paint = encodeTone(colour, 1)
+      const aUv = vertex * 2, bUv = p.indices[i + 1] * 2, cUv = p.indices[i + 2] * 2
+      const textured = spray && p.uvs?.[aUv] >= 0
       const [nx, nz] = normal[vertex]
       for (let j = low; j <= high; j++) for (let k = left; k <= right; k++) {
         const dx = k + 0.5 - a[0], dy = j + 0.5 - a[1]
         const u = (dx * by - dy * bx) / area, v = (ax * dy - ay * dx) / area
         if (u < 0 || v < 0 || u + v > 1) continue
         const h = a[2] + u * (b[2] - a[2]) + v * (c[2] - a[2])
-        const texel = (fy * RESOLUTION + j) * size + fx * RESOLUTION + k
+        const texel = (fy * resolution + j) * size + fx * resolution + k
         if (h <= depth[texel]) continue
+        let shaded = paint
+        if (textured) {
+          const tx = p.uvs[aUv] + u * (p.uvs[bUv] - p.uvs[aUv]) + v * (p.uvs[cUv] - p.uvs[aUv])
+          const ty = p.uvs[aUv + 1] + u * (p.uvs[bUv + 1] - p.uvs[aUv + 1]) + v * (p.uvs[cUv + 1] - p.uvs[aUv + 1])
+          const from = (Math.floor(ty * spray.height) * spray.width + Math.floor(tx * spray.width)) * 4
+          const coverage = spray.data[from + 3] / 255
+          if (coverage < 0.45) continue
+          shaded = encodeTone(colour, 0.66 + 0.5 * spray.data[from] / (255 * coverage))
+        }
         depth[texel] = h
         const at = texel * PIXEL
-        channel[at] = paint[0]
-        channel[at + 1] = paint[1]
-        channel[at + 2] = paint[2]
+        channel[at] = shaded[0]
+        channel[at + 1] = shaded[1]
+        channel[at + 2] = shaded[2]
         channel[at + 3] = 245
         channel[at + 4] = nx
         channel[at + 5] = nz
@@ -141,7 +159,7 @@ function views(p) {
       }
     }
   }
-  return { size, channel }
+  return resolution === RESOLUTION ? { size, channel } : downsample({ size, channel })
 }
 
 function downsample({ size, channel }) {
@@ -236,9 +254,9 @@ function blocks(image, { size, channel }) {
   return result
 }
 
-function atlas(p) {
+function atlas(p, spray) {
   const records = []
-  let level = views(p)
+  let level = views(p, spray)
   for (let i = 0; i < LEVELS; i++) {
     for (let image = 0; image < 3; image++) records.push({ image, level: i, size: level.size, bytes: blocks(image, level) })
     if (i > 0) records.push({ image: 3, level: i - 1, size: level.size, bytes: blocks(3, level) })
@@ -257,9 +275,9 @@ function atlas(p) {
   return Buffer.concat([header, ...records.map(({ bytes }) => bytes)])
 }
 
-export async function bakePack(models, directory, version) {
-  if (models.length < 1 || models.length > 24 || new Set(models.map(({ id }) => id)).size !== models.length) {
-    throw new Error('The tree pack must have 1–24 unique models.')
+export async function bakePack({ models, spray }, directory, version) {
+  if (models.length < 1 || models.length > 16 || new Set(models.map(({ id }) => id)).size !== models.length) {
+    throw new Error('The tree pack must have 1–16 unique models.')
   }
   await mkdir(directory, { recursive: true })
   const plants = models.map(shape)
@@ -270,9 +288,15 @@ export async function bakePack(models, directory, version) {
     await writeFile(join(directory, name + '.br'), packed)
   }
   await put('plants.bin', plantRecords(plants))
+  if (spray) {
+    const bytes = make('SISP', 16 + spray.data.length)
+    uints(bytes, 8, [spray.width, spray.height])
+    bytes.set(spray.data, 16)
+    await put('spray.bin', bytes)
+  }
   for (const [i, p] of plants.entries()) {
     const n = String(i).padStart(2, '0')
-    await put('atlas_' + n + '.bin', atlas(p))
+    await put('atlas_' + n + '.bin', atlas(p, spray))
     await put('near_' + n + '.bin', nearMesh(p))
   }
   await writeFile(join(directory, 'manifest.json'), JSON.stringify({

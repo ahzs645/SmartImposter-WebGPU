@@ -60,3 +60,25 @@ test('a resident tile replaces its own coarse trees until eviction', () => {
   assert.equal(after.detailed, before.detailed + 1)
   assert.deepEqual(encodeForest(world).bytes, before.bytes)
 })
+
+test('the coarse roadside forest is dense and fixed as the camera moves', () => {
+  const src = exampleScene()
+  const sparse = { size: 256, generation: 1 }
+  const corridor = { ...sparse, route: [[400, -1000], [400, 1000]] }
+  const before = prepareScene({ ...src, liveTreeTiles: sparse }, [variant])
+  const after = prepareScene({ ...src, liveTreeTiles: corridor }, [variant])
+  const count = (world) => world.coarse.filter(({ tile }) => tile === '2/0').length
+  assert(count(after) > 1.5 * count(before))
+  const moved = prepareScene({ ...src, liveTreeTiles: corridor, camera: { position: [199, 200, 300] } }, [variant])
+  assert.deepEqual(encodeForest(after).bytes, encodeForest(moved).bytes)
+})
+
+test('a water boundary cannot carve away high ground', () => {
+  const src = smallScene()
+  src.water = [{ elevationMeters: 105, rings: [[[-12, -12], [12, -12], [12, 12], [-12, 12]]] }]
+  const { terrain } = prepareScene(src, [variant])
+  assert.equal(terrain.coverage(-10, -10), 100)
+  assert.equal(terrain.coverage(0, 0), 210)
+  const view = new DataView(terrain.bytes.buffer)
+  assert.equal(view.getFloat32(44 + 9 * 4 + 6 * 4, true), 5)
+})

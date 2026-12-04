@@ -25,11 +25,12 @@ when needed. Run `npm run test:pgmaps` to check the scene and tile inputs.
 
 ## PGMaps worker
 
-PGMaps calls the same build with `--models=<generated mesh JSON>`. Each model
-supplies an id, normalized positions, normals, bark flags, triangle indices, and
-foliage and bark colours. `bake.mjs` produces the meshes and 144 depth and colour
-views per tree on the CPU, with coverage-preserving mipmaps. No browser bake is
-required. The output records its version and the generated source kit's hash.
+PGMaps calls the same build with `--models=<generated mesh JSON>`. The input
+contains the generated bough texture and the mesh positions, normals, bark
+weights, texture coordinates, triangle indices and palette for each drawing.
+`bake.mjs` uses the same foliage cutout for the mesh and the 144 depth and
+colour views per drawing. It bakes on the CPU with coverage-preserving mipmaps.
+The output records its version and the generated source kit's hash.
 
 The module worker receives `pgmaps-worker-init` with the transferred canvas,
 and then scene, camera, viewport, environment and tree-tile messages. Scene v1
@@ -39,13 +40,15 @@ crown width. The demo's older SISC reader uses uniform scale. PGMaps' internal
 SISC v2 writes a separate horizontal scale without changing PGMaps saved files.
 
 The route's terrain and material mask stay mounted across tree-tile updates.
-Coarse trees are replaced inside a tile only when the new detail is drawable.
-The same update restores coarse trees when a detail tile is removed. Field
-camera clipping is applied to meshes, depth impostors, far crowns and shadows.
-The live view caps its buffer at 1.3 million pixels and its total stand at
-500,000 stems. Lighting, snow cover and visibility update on the camera without
-regrowing the trees. This is an interactive renderer. Report class rasters are
-handled by PGMaps' report renderers.
+With `tree-tile-route-v1`, fallback trees grow at finer spacing in the tiles
+within 480 metres of the route. The worker budgets about 96,000 candidate
+positions there and uses a coarser grid elsewhere. Distant ground uses the
+inventory crown closure to fill between the impostors. The same frame swaps
+detail for coarse trees in a tile, and eviction restores coarse trees. The
+viewing gap applies to trees, canopy shading and shadows. The buffer holds up
+to 1.3 million pixels and the stand holds up to 500,000 stems. Lighting, snow
+cover and visibility update during the drive. PGMaps' report renderers handle
+report class rasters.
 
 ## Asset provenance
 

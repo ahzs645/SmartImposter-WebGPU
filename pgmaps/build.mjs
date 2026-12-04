@@ -32,7 +32,7 @@ if (!cli) {
 }
 
 const input = process.argv.find((arg) => arg.startsWith('--models='))?.slice('--models='.length)
-const models = input ? JSON.parse(await readFile(input, 'utf8')) : exampleModels()
+const models = input ? JSON.parse(await readFile(input, 'utf8')) : { models: exampleModels() }
 const bakeSource = await readFile(join(directory, 'bake.mjs'))
 const key = createHash('sha256').update(bakeSource).update(JSON.stringify(models)).update(version).digest('hex')
 const previousKey = await readFile(join(output, 'assets', 'key'), 'utf8').catch(() => '')

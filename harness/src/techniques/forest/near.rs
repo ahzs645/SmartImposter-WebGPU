@@ -218,6 +218,30 @@ impl Meshes {
             t.create_view(&Default::default())
         };
         let dummies = [dummy([128, 128, 128, 255]), dummy([128, 128, 255, 255]), dummy([110, 90, 70, 255]), dummy([128, 128, 255, 255])];
+        // All PGMaps drawings sample one generated sheet of bough and leaf coverage.
+        let spray = if world.scene.has_widths() {
+            data::fetch_sync("packs/pgmaps/spray.bin").ok().and_then(|bytes| {
+                if bytes.len() < 16 || &bytes[..4] != b"SISP" { return None; }
+                let width = u32::from_le_bytes(bytes[8..12].try_into().ok()?);
+                let height = u32::from_le_bytes(bytes[12..16].try_into().ok()?);
+                if width == 0 || height == 0 || width > 1024 || height > 1024
+                    || bytes.len() != 16 + (width * height * 4) as usize { return None; }
+                let size = wgpu::Extent3d { width, height, depth_or_array_layers: 1 };
+                let texture = d.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("PGMaps generated foliage"), size, mip_level_count: 1, sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba8Unorm,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                });
+                ctx.queue.write_texture(
+                    wgpu::TexelCopyTextureInfo { texture: &texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                    &bytes[16..],
+                    wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(width * 4), rows_per_image: Some(height) },
+                    size,
+                );
+                Some(texture.create_view(&Default::default()))
+            })
+        } else { None };
         let mut meshes: Vec<Option<VariantMeshes>> = Vec::new();
         let mut buckets: Vec<Bucket> = Vec::new();
         let mut part_recs: Vec<[f32; 12]> = Vec::new();
@@ -294,6 +318,7 @@ impl Meshes {
                     }
                     Err(e) => web_sys::console::warn_1(&JsValue::from_str(&format!("forest: {e}: flat colours instead"))),
                 }
+                if spray.is_some() { views[0] = spray.clone(); }
                 let view = |k: usize| wgpu::BindGroupEntry { binding: k as u32, resource: wgpu::BindingResource::TextureView(views[k].as_ref().unwrap_or(&dummies[k])) };
                 let bg = d.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("forest materials"),

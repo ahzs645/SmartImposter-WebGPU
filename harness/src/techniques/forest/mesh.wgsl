@@ -272,12 +272,18 @@ fn mesh_color(v: MeshOut) -> MeshMat {
         ao = pow(bn.b, 1.5);
     }
     if (fu.mode.w != 0u) {
-        let palette = select(info.bark_tint.rgb, info.leaf_tint.rgb, leaf);
-        let detail = 0.82 + 0.35 * vnoise(v.p_plant.xz * 4.0 + vec2f(v.p_plant.y * 3.0));
+        let woody = select(f32(leaf_id) / 63.0, 0.0, leaf);
+        let palette = mix(info.leaf_tint.rgb, info.bark_tint.rgb, woody);
+        var detail = 0.88 + 0.24 * vnoise(v.p_plant.xz * 4.0 + vec2f(v.p_plant.y * 3.0));
+        if (v.uv.x >= 0.0) {
+            opacity = select(0.0, 1.0, ca.a >= 0.45);
+            detail = 0.66 + 0.5 * ca.r / max(ca.a, 0.001);
+        }
         albedo = palette * tree_tint(seed, select(0.0, 1.0, leaf)) * detail;
         ao = select(0.85, 0.95, leaf);
         trans = select(vec3f(0.0), albedo * info.trans.rgb, leaf);
         nrm_tex = vec3f(0.5, 0.5, 1.0);
+        glossy = false;
     }
     // normal map (DirectX convention); the back of a leaf sees the mirrored bumps
     let xy = nrm_tex.rg * 2.0 - 1.0;
