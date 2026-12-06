@@ -1,10 +1,6 @@
-/target/
-/stage/
-/packs/
-/results/
-/harness/pkg/
+node_modules/
+target/
+dist-pgmaps-worker/
+dist-pgmaps-worker.*
 __pycache__/
-/site/
-/dist-pgmaps-worker/
-/node_modules/
-/dist-pgmaps-worker.stage/
+*.pyc

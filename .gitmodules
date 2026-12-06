@@ -1,4 +1,0 @@
-[submodule "desktop"]
-	path = desktop
-	url = https://github.com/SamG-Coder/SmartImposter
-	shallow = true

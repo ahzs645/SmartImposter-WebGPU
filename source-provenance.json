@@ -1,0 +1,208 @@
+{
+  "schemaVersion": 2,
+  "purpose": "Current source provenance. Bootstrap URLs describe historical origins; current input hashes define maintained content.",
+  "upstream": {
+    "repository": "https://github.com/SamG-Coder/SmartImposter-WebGPU.git",
+    "revision": "a7097fd7947a1d15a3873a9575be92decb92c033",
+    "tree": "6e8cf6c545edf1553fbf11aa0221555cb34fc2a1"
+  },
+  "bootstrapProvenance": {
+    "repository": "https://github.com/ahzs645/SmartImposter-WebGPU.git",
+    "revision": "19e2a3a70dec8f2d46e327bfc4c68c15e039cb28",
+    "tree": "2628db45897f1c59b024c9f90bef6111faedfb02",
+    "purpose": "Historical origin of the initial overlay and patch set; not an equality constraint on maintained composition."
+  },
+  "consumerReference": {
+    "repository": "https://github.com/ahzs645/PGMaps.git",
+    "revision": "c5883ca885718170976a26fb46a9dc8ec9485e37",
+    "purpose": "Evidence reference only; PGMaps is not fetched or modified by composition."
+  },
+  "submodules": [
+    {
+      "path": "desktop",
+      "repository": "https://github.com/SamG-Coder/SmartImposter",
+      "revision": "f1a9995d66bea986d8c1846dfc5502b4417bd8f8",
+      "initializedByComposition": false
+    }
+  ],
+  "composition": {
+    "expectedTree": "2628db45897f1c59b024c9f90bef6111faedfb02",
+    "inputsSha256": "42f251eb6bb9c136f424cd2f3c90f51c107c5bc4c901b37c08602b4838c218a0",
+    "commitIdentity": {
+      "name": "Integration Builder",
+      "email": "noreply@local.invalid",
+      "timestamp": "2026-12-06T00:00:00+00:00"
+    }
+  },
+  "patches": [
+    {
+      "file": "patches/0001-pgmaps-renderer-harness.patch",
+      "sha256": "ca5bc32b7a1621bc48c19bde44c9d3e857b6236274f7bf4a1f8923a475b868e6",
+      "paths": [
+        "harness/Cargo.toml",
+        "harness/build.rs",
+        "harness/src/env.rs",
+        "harness/src/gpu.rs",
+        "harness/src/lib.rs",
+        "harness/src/pack.rs",
+        "harness/src/shaders/common.wgsl",
+        "harness/src/techniques/forest/far_gbuf.wgsl",
+        "harness/src/techniques/forest/light.wgsl",
+        "harness/src/techniques/forest/march.wgsl",
+        "harness/src/techniques/forest/mesh.wgsl",
+        "harness/src/techniques/forest/near.rs",
+        "harness/src/techniques/forest/shared.wgsl",
+        "harness/src/techniques/near/data.rs",
+        "harness/src/techniques/shadows/build.rs",
+        "harness/src/techniques/shadows/build.wgsl",
+        "harness/src/techniques/shadows/resolve.wgsl",
+        "harness/src/techniques/t5_canopy.rs",
+        "harness/src/techniques/tf_far.rs",
+        "harness/src/techniques/tf_far_compute.wgsl",
+        "harness/src/techniques/tf_far_core.wgsl",
+        "harness/src/techniques/ts_shadows.rs",
+        "harness/src/techniques/tz_forest.rs"
+      ],
+      "purpose": "Expose the PGMaps worker/scene integration and adapt terrain, water, vegetation, lighting, and rendering data in the existing Rust/WGSL harness.",
+      "removeWhen": "Upstream exposes an equivalent supported renderer/worker API and accepts the remaining generic fixes; migrate app-specific changes into the owned adapter before removing this patch.",
+      "bootstrapSource": {
+        "repository": "https://github.com/ahzs645/SmartImposter-WebGPU.git",
+        "revision": "19e2a3a70dec8f2d46e327bfc4c68c15e039cb28",
+        "tree": "2628db45897f1c59b024c9f90bef6111faedfb02"
+      }
+    },
+    {
+      "file": "patches/0002-build-and-docs.patch",
+      "sha256": "e50c371c6e7a8bece3831046d5dc1b0ac59c974f473bcab49484929e10217da5",
+      "paths": [
+        ".gitignore",
+        ".gitmodules",
+        "README.md"
+      ],
+      "purpose": "Preserve integration build-output ignores, shallow desktop-submodule preference, and the PGMaps entry point in upstream documentation.",
+      "removeWhen": "These metadata changes are upstreamed or become unnecessary when the maintained integration wrapper owns all build/documentation entry points.",
+      "bootstrapSource": {
+        "repository": "https://github.com/ahzs645/SmartImposter-WebGPU.git",
+        "revision": "19e2a3a70dec8f2d46e327bfc4c68c15e039cb28",
+        "tree": "2628db45897f1c59b024c9f90bef6111faedfb02"
+      }
+    }
+  ],
+  "overlay": [
+    {
+      "file": "overlay/package-lock.json",
+      "target": "package-lock.json",
+      "mode": "100644",
+      "sha256": "208ff210e5445230ff2f9f8dabc6984ac5617ee4da1214acb24e48341a656af6",
+      "blob": "366a8bc093143b84f546e7fa679e386a0ea452d7",
+      "bootstrapSourceUrl": "https://github.com/ahzs645/SmartImposter-WebGPU/blob/19e2a3a70dec8f2d46e327bfc4c68c15e039cb28/package-lock.json"
+    },
+    {
+      "file": "overlay/package.json",
+      "target": "package.json",
+      "mode": "100644",
+      "sha256": "5b74eb4879066691ea6c2eb01a8160e81721ef2cedd9e89e247536b197e8873d",
+      "blob": "8e501b2aa0b023c996d66add954168fb667c4dcd",
+      "bootstrapSourceUrl": "https://github.com/ahzs645/SmartImposter-WebGPU/blob/19e2a3a70dec8f2d46e327bfc4c68c15e039cb28/package.json"
+    },
+    {
+      "file": "overlay/pgmaps/README.md",
+      "target": "pgmaps/README.md",
+      "mode": "100644",
+      "sha256": "fb6e33755b0882fd3cbb278a407d545b0cb289f5d0c636a61eae88c9fab8dec1",
+      "blob": "dd3b335b0110677d8187085eb6c6c44ddf6772a4",
+      "bootstrapSourceUrl": "https://github.com/ahzs645/SmartImposter-WebGPU/blob/19e2a3a70dec8f2d46e327bfc4c68c15e039cb28/pgmaps/README.md"
+    },
+    {
+      "file": "overlay/pgmaps/bake.mjs",
+      "target": "pgmaps/bake.mjs",
+      "mode": "100644",
+      "sha256": "b7e1e15c78ebc46736b6288f50d70b6fb67c650c2b97824e43fdf285dfbf7d40",
+      "blob": "707185b9fb56b55eb26ec4336dfb377ad9f02c3b",
+      "bootstrapSourceUrl": "https://github.com/ahzs645/SmartImposter-WebGPU/blob/19e2a3a70dec8f2d46e327bfc4c68c15e039cb28/pgmaps/bake.mjs"
+    },
+    {
+      "file": "overlay/pgmaps/build.mjs",
+      "target": "pgmaps/build.mjs",
+      "mode": "100644",
+      "sha256": "fb4f45cfdf2b6010baf5e057b52796043d26b04cfb19275e568a8aeeebefe13f",
+      "blob": "ad2ff90d8745d3898a64eec306786fb9ae574d35",
+      "bootstrapSourceUrl": "https://github.com/ahzs645/SmartImposter-WebGPU/blob/19e2a3a70dec8f2d46e327bfc4c68c15e039cb28/pgmaps/build.mjs"
+    },
+    {
+      "file": "overlay/pgmaps/example-view.js",
+      "target": "pgmaps/example-view.js",
+      "mode": "100644",
+      "sha256": "441ee183aef21e0e1f64f2426d4c04c4e81074e9bad7c388a5b49a4975ba4564",
+      "blob": "d3f0d13cec014271dfd7c9dc223f14112b7df097",
+      "bootstrapSourceUrl": "https://github.com/ahzs645/SmartImposter-WebGPU/blob/19e2a3a70dec8f2d46e327bfc4c68c15e039cb28/pgmaps/example-view.js"
+    },
+    {
+      "file": "overlay/pgmaps/example.mjs",
+      "target": "pgmaps/example.mjs",
+      "mode": "100644",
+      "sha256": "50288b7669dd6ba11602afad6cf17d4793d8ccc43bf48fc9427a880caae6723b",
+      "blob": "e67d2aa6a740193b05171f8646101124de2ad372",
+      "bootstrapSourceUrl": "https://github.com/ahzs645/SmartImposter-WebGPU/blob/19e2a3a70dec8f2d46e327bfc4c68c15e039cb28/pgmaps/example.mjs"
+    },
+    {
+      "file": "overlay/pgmaps/index.html",
+      "target": "pgmaps/index.html",
+      "mode": "100644",
+      "sha256": "0d8509ef395ea3af8a244d926a67c07cb5333add13a00822cee604c1c30f30fb",
+      "blob": "ffcd747c8ef4e041023d263574e17a42e1a53281",
+      "bootstrapSourceUrl": "https://github.com/ahzs645/SmartImposter-WebGPU/blob/19e2a3a70dec8f2d46e327bfc4c68c15e039cb28/pgmaps/index.html"
+    },
+    {
+      "file": "overlay/pgmaps/pgmaps-engine.js",
+      "target": "pgmaps/pgmaps-engine.js",
+      "mode": "100644",
+      "sha256": "8d7a47c8994b5a6b42b4e794b4835277948e2b7d29087c7044fd8fcf961f7a95",
+      "blob": "3f11951e572ae23475bb06a5bf2ab424aa4daebf",
+      "bootstrapSourceUrl": "https://github.com/ahzs645/SmartImposter-WebGPU/blob/19e2a3a70dec8f2d46e327bfc4c68c15e039cb28/pgmaps/pgmaps-engine.js"
+    },
+    {
+      "file": "overlay/pgmaps/scene.mjs",
+      "target": "pgmaps/scene.mjs",
+      "mode": "100644",
+      "sha256": "b91eb61353f79a3b7f5b03b92a04beff524a4b9c2a0fa76421adc759f4f2ec9b",
+      "blob": "2e85f1bade0c18403c684b75a07f2d0f04975fd1",
+      "bootstrapSourceUrl": "https://github.com/ahzs645/SmartImposter-WebGPU/blob/19e2a3a70dec8f2d46e327bfc4c68c15e039cb28/pgmaps/scene.mjs"
+    },
+    {
+      "file": "overlay/pgmaps/scene.test.mjs",
+      "target": "pgmaps/scene.test.mjs",
+      "mode": "100644",
+      "sha256": "cb34349ad50f1ce218119573016eaff367e1e8a15c79acfbd93c6f7f61e50dcc",
+      "blob": "8d700b01c7004c44340db8986db5f6807a19bb32",
+      "bootstrapSourceUrl": "https://github.com/ahzs645/SmartImposter-WebGPU/blob/19e2a3a70dec8f2d46e327bfc4c68c15e039cb28/pgmaps/scene.test.mjs"
+    },
+    {
+      "file": "overlay/pgmaps/serve.mjs",
+      "target": "pgmaps/serve.mjs",
+      "mode": "100644",
+      "sha256": "11d938a262545b09586a6598d565a66e994963615b70ca873fb9e6e06f7ede58",
+      "blob": "0987b099ac18c734578335267ecf150566819d2e",
+      "bootstrapSourceUrl": "https://github.com/ahzs645/SmartImposter-WebGPU/blob/19e2a3a70dec8f2d46e327bfc4c68c15e039cb28/pgmaps/serve.mjs"
+    }
+  ],
+  "licenses": [
+    {
+      "file": "LICENSE",
+      "sha256": "fe0b20ff40201e73a266d3fd499156eab0752ad1fc0f7f8558c24f347dc740c2",
+      "source": "https://github.com/SamG-Coder/SmartImposter-WebGPU/blob/a7097fd7947a1d15a3873a9575be92decb92c033/LICENSE"
+    }
+  ],
+  "materialization": {
+    "mode": "sparse",
+    "directories": [
+      "harness",
+      "export",
+      "sitepack",
+      "tools",
+      "pgmaps"
+    ],
+    "rootFilesIncluded": true,
+    "unchangedOmittedSubtrees": "Validated by pinned Git tree identity; unrelated benchmark/media bytes are not downloaded."
+  }
+}

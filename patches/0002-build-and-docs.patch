@@ -1,0 +1,32 @@
+diff --git a/.gitignore b/.gitignore
+index 27ba66267e5e8fe39dec9a97064fd3c8283bf933..2028b525d8ad1b4bd42bf4bd3ef2954369275b75 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -5,3 +5,6 @@
+ /harness/pkg/
+ __pycache__/
+ /site/
++/dist-pgmaps-worker/
++/node_modules/
++/dist-pgmaps-worker.stage/
+diff --git a/.gitmodules b/.gitmodules
+index 6b7b7b240e6d30e746feb27b546ab25201ef9228..c4730563c0476405ded4447035267865b81e444c 100644
+--- a/.gitmodules
++++ b/.gitmodules
+@@ -1,3 +1,4 @@
+ [submodule "desktop"]
+ 	path = desktop
+ 	url = https://github.com/SamG-Coder/SmartImposter
++	shallow = true
+diff --git a/README.md b/README.md
+index 38a217da82877df6fdf24d54320a543fdfd7c69f..2f9ce94786ece44812928f740320253bc2391874 100644
+--- a/README.md
++++ b/README.md
+@@ -1,5 +1,7 @@
+ # SmartImposter WebGPU: millions of trees in a browser
+ 
++[PGMaps worker and interactive example](pgmaps/README.md)
++
+ ![A river valley in the 4 million tree forest, drawn in the browser](showcase/views/river-valley.jpg)
+ 
+ [SmartImposter](https://github.com/SamG-Coder/SmartImposter) is a Rust and Vulkan renderer that

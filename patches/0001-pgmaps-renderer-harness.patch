@@ -1,0 +1,1463 @@
+diff --git a/harness/Cargo.toml b/harness/Cargo.toml
+index 77b012b6fea8ea0741a35276091ade904b17a744..63e3a9bbb526e1a236c54074bab1a39e298e87b8 100644
+--- a/harness/Cargo.toml
++++ b/harness/Cargo.toml
+@@ -7,12 +7,15 @@ description = "Browser WebGPU benchmark harness for the forest experiments (HARN
+ [lib]
+ crate-type = ["cdylib", "rlib"]
+ 
++[features]
++pgmaps = []
++
+ [dependencies]
+ wgpu = { version = "30", default-features = false, features = ["webgpu", "wgsl", "std"] }
+ wasm-bindgen = "=0.2.130"
+ wasm-bindgen-futures = "0.4"
+ js-sys = "0.3"
+-web-sys = { version = "0.3", features = ["HtmlCanvasElement", "Window", "Document", "Performance", "console"] }
++web-sys = { version = "0.3", features = ["HtmlCanvasElement", "OffscreenCanvas", "Window", "Document", "Performance", "console"] }
+ bytemuck = { version = "1", features = ["derive"] }
+ glam = { version = "0.29", features = ["bytemuck"] }
+ console_error_panic_hook = "0.1"
+diff --git a/harness/build.rs b/harness/build.rs
+index 07564cbc8636cb994e92f96e9ed01c512b096c25..cfa751f7f51c14e4a2c1a7c16dde753a84998e6a 100644
+--- a/harness/build.rs
++++ b/harness/build.rs
+@@ -15,12 +15,14 @@ fn main() {
+         .map(|p| p.file_stem().unwrap().to_string_lossy().into_owned())
+         .collect();
+     names.sort();
++    let pgmaps = std::env::var_os("CARGO_FEATURE_PGMAPS").is_some();
+     let mut out = String::new();
+     for n in &names {
+         let path = dir.join(format!("{n}.rs"));
+         println!("cargo:rerun-if-changed={}", path.display());
+         writeln!(out, "#[path = {:?}]\npub mod {n};", path.to_string_lossy().replace('\\', "/")).unwrap();
+     }
++    if pgmaps { names.retain(|name| name == "tz_forest"); }
+     writeln!(out, "/// Every technique in `src/techniques`, by file name.").unwrap();
+     writeln!(out, "pub fn all() -> Vec<&'static Entry> {{\n    vec![{}]\n}}", names.iter().map(|n| format!("&{n}::ENTRY")).collect::<Vec<_>>().join(", ")).unwrap();
+     std::fs::write(std::path::Path::new(&std::env::var("OUT_DIR").unwrap()).join("registry.rs"), out).unwrap();
+diff --git a/harness/src/env.rs b/harness/src/env.rs
+index fff28215448666a9f3bd317199bc5f3a5282c5d3..87719c728e81ba1c3e65990e0c9de29dfa9a98bc 100644
+--- a/harness/src/env.rs
++++ b/harness/src/env.rs
+@@ -37,11 +37,15 @@ impl Environment {
+                 let k = j * n + i;
+                 let (il, ir, jd, ju) = (i.saturating_sub(1), (i + 1).min(n - 1), j.saturating_sub(1), (j + 1).min(n - 1));
+                 // (world.rs World::mesh)
+-                let dx = (terrain.heights[j * n + ir] - terrain.heights[j * n + il]) / (terrain.xs[ir] - terrain.xs[il]).max(1e-3);
+-                let dz = (terrain.heights[ju * n + i] - terrain.heights[jd * n + i]) / (terrain.xs[ju] - terrain.xs[jd]).max(1e-3);
++                let elevation = |index| {
++                    let height: f32 = terrain.heights[index];
++                    if height.is_finite() { height } else if terrain.heights[k].is_finite() { terrain.heights[k] } else { 0.0 }
++                };
++                let dx = (elevation(j * n + ir) - elevation(j * n + il)) / (terrain.xs[ir] - terrain.xs[il]).max(1e-3);
++                let dz = (elevation(ju * n + i) - elevation(jd * n + i)) / (terrain.xs[ju] - terrain.xs[jd]).max(1e-3);
+                 let nrm = Vec3::new(-dx, 1.0, -dz).normalize();
+                 let o = k * 20;
+-                vb[o..o + 12].copy_from_slice(bytemuck::cast_slice(&[terrain.xs[i], terrain.heights[k], terrain.xs[j]]));
++                vb[o..o + 12].copy_from_slice(bytemuck::cast_slice(&[terrain.xs[i], elevation(k), terrain.xs[j]]));
+                 let q = |v: f32| (v.clamp(-1.0, 1.0) * 127.0).round() as i8 as u8;
+                 vb[o + 12..o + 16].copy_from_slice(&[q(nrm.x), q(nrm.y), q(nrm.z), q(terrain.bank[k] as f32 / 255.0)]);
+                 vb[o + 16..o + 20].copy_from_slice(&terrain.depth[k].to_le_bytes());
+@@ -63,7 +67,11 @@ impl Environment {
+                     for i in ci..i1 {
+                         let a = (j * n + i) as u32;
+                         let (b, c) = (a + 1, a + n as u32);
+-                        ib.extend_from_slice(&[a, c, b, b, c, c + 1]);
++                        for triangle in [[a, c, b], [b, c, c + 1]] {
++                            if triangle.iter().all(|&index| terrain.heights[index as usize].is_finite()) {
++                                ib.extend_from_slice(&triangle);
++                            }
++                        }
+                     }
+                 }
+                 for j in cj..=j1 {
+@@ -73,6 +81,7 @@ impl Environment {
+                         hi = hi.max(terrain.heights[k] + terrain.depth[k]);
+                     }
+                 }
++                if first as usize == ib.len() { continue; }
+                 chunks.push(Chunk { lo: Vec3::new(terrain.xs[ci], lo, terrain.xs[cj]), hi: Vec3::new(terrain.xs[i1], hi, terrain.xs[j1]), first, count: ib.len() as u32 - first });
+             }
+         }
+diff --git a/harness/src/gpu.rs b/harness/src/gpu.rs
+index cef5b03ce00a774980514e4721c9440b3898fd2d..bcdf2cce01bee07e5990d3f897372b2ab2d35d23 100644
+--- a/harness/src/gpu.rs
++++ b/harness/src/gpu.rs
+@@ -108,6 +108,7 @@ pub struct FrameInfo {
+     /// the frustum's left, right, bottom, top and near planes in world space: a point p is inside
+     /// when dot(plane.xyz, p) + plane.w >= 0 for all five (no far plane: the projection is infinite)
+     pub planes: [Vec4; 5],
++    pub viewing_gap: [f32; 4],
+ }
+ 
+ impl FrameInfo {
+@@ -141,9 +142,19 @@ impl FrameInfo {
+             prev_view_proj_rel: prev.map_or(view_proj_rel, |p| p.view_proj_rel),
+             prev_pos: prev.map_or(cam.pos, |p| p.cam.pos),
+             planes,
++            viewing_gap: [0.0; 4],
+         }
+     }
+ 
++    pub fn gap_hides(&self, position: Vec3, reach: f32) -> bool {
++        let [x, z, half, max_distance] = self.viewing_gap;
++        if max_distance <= 0.0 { return false; }
++        let offset = position - self.cam.pos;
++        let distance = offset.x.hypot(offset.z);
++        distance <= max_distance && (distance <= reach.max(0.5) ||
++            offset.x * x + offset.z * z >= distance * (half + (reach / distance).clamp(0.0, 1.0).asin()).cos())
++    }
++
+     /// Is the sphere at least partly inside the frustum?
+     pub fn sphere_visible(&self, centre: Vec3, radius: f32) -> bool {
+         self.planes.iter().all(|p| p.truncate().dot(centre) + p.w >= -radius)
+@@ -174,6 +185,9 @@ pub struct FrameUniform {
+     pub params: [f32; 4],
+     pub size: [f32; 4],
+     pub counters: [u32; 4],
++    pub viewing_gap: [f32; 4],
++    pub weather: [f32; 4],
++    pub style: [u32; 4],
+ }
+ 
+ impl FrameUniform {
+@@ -191,6 +205,9 @@ impl FrameUniform {
+             params: [light.exposure, light.haze, forest_radius, terrain_half],
+             size: [width as f32, height as f32, 1.0 / width as f32, 1.0 / height as f32],
+             counters: [f.index, f.still, plants, debug],
++            viewing_gap: [0.0; 4],
++            weather: [0.0; 4],
++            style: [0; 4],
+         }
+     }
+ }
+diff --git a/harness/src/lib.rs b/harness/src/lib.rs
+index 7d0963aaccb5ad9d241ea3f018c71d90b6e42a2d..8b208c013cebde5eea64010deeb7d6b01fcfc06f 100644
+--- a/harness/src/lib.rs
++++ b/harness/src/lib.rs
+@@ -53,6 +53,7 @@ fn json_str(s: &str) -> String {
+ pub struct Harness {
+     ctx: Ctx,
+     surface: wgpu::Surface<'static>,
++    surface_config: wgpu::SurfaceConfiguration,
+     adapter_info: String,
+     present: env::Present,
+     variants: Vec<pack::Variant>,
+@@ -67,6 +68,8 @@ pub struct Harness {
+     still: u32,
+     last: Option<FrameInfo>,
+     debug: u32,
++    viewing_gap: [f32; 4],
++    scene_weather: [f32; 4],
+ }
+ 
+ /// The techniques built into this harness: a JSON list of { name, about }.
+@@ -80,10 +83,20 @@ pub fn technique_list() -> String {
+ impl Harness {
+     /// Set WebGPU up on `canvas` (its width and height are the picture's size).
+     pub async fn create(canvas: web_sys::HtmlCanvasElement, fov_y_deg: f32) -> Result<Harness, JsValue> {
+-        console_error_panic_hook::set_once();
+         let (width, height) = (canvas.width(), canvas.height());
++        Self::create_for_surface(wgpu::SurfaceTarget::Canvas(canvas), width, height, fov_y_deg).await
++    }
++
++    /// Start the same renderer on a canvas transferred to a worker.
++    pub async fn create_offscreen(canvas: web_sys::OffscreenCanvas, fov_y_deg: f32) -> Result<Harness, JsValue> {
++        let (width, height) = (canvas.width(), canvas.height());
++        Self::create_for_surface(wgpu::SurfaceTarget::OffscreenCanvas(canvas), width, height, fov_y_deg).await
++    }
++
++    async fn create_for_surface(target: wgpu::SurfaceTarget<'static>, width: u32, height: u32, fov_y_deg: f32) -> Result<Harness, JsValue> {
++        console_error_panic_hook::set_once();
+         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+-        let surface = instance.create_surface(wgpu::SurfaceTarget::Canvas(canvas)).map_err(js_err)?;
++        let surface = instance.create_surface(target).map_err(js_err)?;
+         let adapter = instance
+             .request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, compatible_surface: Some(&surface), ..Default::default() })
+             .await
+@@ -165,6 +178,7 @@ impl Harness {
+         Ok(Harness {
+             ctx,
+             surface,
++            surface_config: config,
+             adapter_info,
+             present,
+             variants: Vec::new(),
+@@ -179,9 +193,30 @@ impl Harness {
+             still: 0,
+             last: None,
+             debug: 0,
++            viewing_gap: [0.0; 4],
++            scene_weather: [0.0; 4],
+         })
+     }
+ 
++    /// Reconfigure size or lens while retaining the adapter and shared plant assets.
++    /// The caller starts the technique once after updating the view and scene.
++    pub fn set_viewport(&mut self, width: u32, height: u32, fov_y_deg: f32) -> Result<(), JsValue> {
++        if width == 0 || height == 0 || width.max(height) > self.ctx.limits.max_texture_dimension_2d ||
++            !(0.0 < fov_y_deg && fov_y_deg < 180.0) {
++            return Err(js_err("invalid viewport size or lens"));
++        }
++        if (self.ctx.targets.width, self.ctx.targets.height) != (width, height) {
++            let config = &mut self.surface_config;
++            config.width = width;
++            config.height = height;
++            self.surface.configure(&self.ctx.device, config);
++            self.ctx.targets = Targets::new(&self.ctx.device, width, height);
++            self.present = env::Present::new(&self.ctx, config.format);
++        }
++        self.ctx.fov_y_deg = fov_y_deg;
++        Ok(())
++    }
++
+     /// The adapter and its limits, as JSON.
+     pub fn adapter_info(&self) -> String {
+         self.adapter_info.clone()
+@@ -190,6 +225,26 @@ impl Harness {
+     /// The pack's light (pack.json "light").
+     pub fn set_light(&mut self, sun_azimuth_deg: f32, sun_elevation_deg: f32, sun_intensity: f32, exposure: f32, haze: f32) {
+         self.ctx.light = Light::new(sun_azimuth_deg, sun_elevation_deg, sun_intensity, exposure, haze);
++        self.still = 0;
++        self.last = None;
++    }
++
++    /// Road-view canopy clipping is display-only. The same wedge clips all bands and their shadows.
++    pub fn set_viewing_gap(&mut self, bearing_deg: f32, half_angle_deg: f32, metres: f32) {
++        let heading = bearing_deg.to_radians();
++        let gap = if metres > 0.0 {
++            [heading.sin(), -heading.cos(), half_angle_deg.to_radians().max(0.0), metres]
++        } else { [0.0; 4] };
++        if self.viewing_gap != gap {
++            self.viewing_gap = gap;
++            self.still = 0;
++            self.last = None;
++        }
++    }
++
++    /// The PGMaps weather values are sent independently of terrain and trees.
++    pub fn set_weather(&mut self, cloud: f32, snow: f32, extinction: f32, wind: f32) {
++        self.scene_weather = [cloud.clamp(0.0, 1.0), snow.clamp(0.0, 1.0), extinction.max(0.0), wind.max(0.0)];
+     }
+ 
+     /// A debug view (common.wgsl debug_view; the desktop's `--debug N`): 0 = the picture.
+@@ -238,16 +293,33 @@ impl Harness {
+     /// Build the environment and the technique. Everything must be loaded.
+     pub fn start(&mut self, technique: &str) -> Result<(), JsValue> {
+         let entry = techniques::find(technique).ok_or_else(|| js_err(format!("no technique named {technique}")))?;
+-        let (Some(terrain), Some(scene), Some(atlases)) = (self.terrain.as_ref(), self.scene.as_ref(), self.atlases.as_ref()) else {
++        let (Some(terrain), Some(scene), Some(_)) = (self.terrain.as_ref(), self.scene.as_ref(), self.atlases.as_ref()) else {
+             return Err(js_err("load the plants, the terrain and a scene first"));
+         };
+         self.environment = Some(env::Environment::new(&self.ctx, terrain, scene));
++        self.build_forest(entry);
++        Ok(())
++    }
++
++    /// A detailed tile replaces part of the coarse stand. Keep the surface, fixed ground,
++    /// mask and shared tree atlases mounted while preparing the replacement.
++    pub fn update_forest(&mut self, scene: Vec<u8>) -> Result<(), JsValue> {
++        let entry = techniques::find("forest").ok_or_else(|| js_err("no forest technique"))?;
++        if self.environment.is_none() {
++            return Err(js_err("the background must be drawn before applying its trees"));
++        }
++        self.load_scene(scene)?;
++        self.build_forest(entry);
++        Ok(())
++    }
++
++    fn build_forest(&mut self, entry: &'static techniques::Entry) {
++        let (terrain, scene, atlases) = (self.terrain.as_ref().unwrap(), self.scene.as_ref().unwrap(), self.atlases.as_ref().unwrap());
+         let world = techniques::World { variants: &self.variants, terrain, scene, atlases, atlas_files: &self.atlas_files };
+         self.technique = Some((entry, (entry.create)(&self.ctx, &world)));
+         self.frame_index = 0;
+         self.still = 0;
+         self.last = None;
+-        Ok(())
+     }
+ 
+     /// Height of the ground (or the water) at (x, z): for a camera that walks.
+@@ -268,8 +340,12 @@ impl Harness {
+         let cam = Camera { pos: glam::Vec3::new(x, y, z), yaw, pitch };
+         self.still = if self.last.as_ref().is_some_and(|l| l.cam == cam) { self.still + 1 } else { 0 };
+         let (w, h) = (self.ctx.targets.width, self.ctx.targets.height);
+-        let info = FrameInfo::new(cam, self.ctx.fov_y_deg, w, h, self.frame_index, self.still, self.last.as_ref());
+-        let uniform = FrameUniform::new(&info, &self.ctx.light, w, h, scene.forest_radius, terrain.half, scene.plant_count() as u32, self.debug);
++        let mut info = FrameInfo::new(cam, self.ctx.fov_y_deg, w, h, self.frame_index, self.still, self.last.as_ref());
++        info.viewing_gap = self.viewing_gap;
++        let mut uniform = FrameUniform::new(&info, &self.ctx.light, w, h, scene.forest_radius, terrain.half, scene.plant_count() as u32, self.debug);
++        uniform.viewing_gap = self.viewing_gap;
++        uniform.weather = self.scene_weather;
++        uniform.style[0] = u32::from(scene.has_widths());
+         self.ctx.queue.write_buffer(&self.ctx.frame_buffer, 0, bytemuck::bytes_of(&uniform));
+ 
+         let screen = match self.surface.get_current_texture() {
+@@ -399,6 +475,10 @@ impl Harness {
+     }
+ }
+ 
+-fn now() -> f64 {
+-    web_sys::window().and_then(|w| w.performance()).map_or(0.0, |p| p.now())
++pub(crate) fn now() -> f64 {
++    use wasm_bindgen::JsCast;
++    js_sys::Reflect::get(&js_sys::global(), &JsValue::from_str("performance"))
++        .ok()
++        .and_then(|value| value.dyn_into::<web_sys::Performance>().ok())
++        .map_or(0.0, |performance| performance.now())
+ }
+diff --git a/harness/src/pack.rs b/harness/src/pack.rs
+index 993a05e53928d185848be92b23e98b7f42262302..430eab664c3a81a39df5ddfa37eec29ed38ef98f 100644
+--- a/harness/src/pack.rs
++++ b/harness/src/pack.rs
+@@ -216,7 +216,8 @@ impl Terrain {
+ 
+     /// Height of the ground (the bed, under water) at (x, z), on the mesh's own triangles.
+     pub fn height_at(&self, x: f32, z: f32) -> f32 {
+-        self.interp(&self.heights, x, z)
++        let height = self.interp(&self.heights, x, z);
++        if height.is_finite() { height } else { 0.0 }
+     }
+ 
+     /// Height of the ground or, over water, of the water's surface.
+@@ -269,6 +270,7 @@ pub struct Scene {
+     /// radius of the grown forest (m)
+     pub forest_radius: f32,
+     pub far_res: usize,
++    widths: Option<Vec<f32>>,
+ }
+ 
+ const SCENE_HEADER: usize = 48;
+@@ -276,22 +278,38 @@ const SCENE_HEADER: usize = 48;
+ impl Scene {
+     pub fn parse(bytes: Vec<u8>) -> Result<Self, String> {
+         let b = &bytes;
+-        if b.len() < SCENE_HEADER || &b[..4] != b"SISC" || u32_at(b, 4) != 1 {
+-            return Err("scene: not a version 1 SISC file".into());
++        if b.len() < SCENE_HEADER || &b[..4] != b"SISC" || !matches!(u32_at(b, 4), 1 | 2) {
++            return Err("scene: unsupported SISC file".into());
+         }
++        let has_widths = u32_at(b, 4) == 2;
+         let (trees, upright, tilted) = (u32_at(b, 8) as usize, u32_at(b, 12) as usize, u32_at(b, 16) as usize);
+         let forest_radius = f32_at(b, 20);
+         if u32_at(b, 24) != 24 || u32_at(b, 28) != 32 {
+             return Err("scene: unexpected record sizes".into());
+         }
+         let far_res = u32_at(b, 32) as usize;
+-        if b.len() < SCENE_HEADER + upright * 24 + tilted * 32 + far_res * far_res * 4 {
+-            return Err("scene file is truncated".into());
++        let width_offset = SCENE_HEADER + upright * 24 + tilted * 32 + far_res * far_res * 4;
++        if trees > upright || b.len() < width_offset + if has_widths { (upright + tilted) * 4 } else { 0 } {
++            return Err("scene file is truncated or has invalid counts".into());
++        }
++        let widths = has_widths.then(|| {
++            b[width_offset..width_offset + (upright + tilted) * 4]
++                .chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect::<Vec<_>>()
++        });
++        if widths.as_ref().is_some_and(|sizes| sizes.iter().any(|&s| !s.is_finite() || s <= 0.0)) {
++            return Err("scene: invalid horizontal scale".into());
+         }
+         if (b.as_ptr() as usize) % 4 != 0 {
+             return Err("scene bytes are not 4-byte aligned".into());
+         }
+-        Ok(Scene { bytes, trees, upright, tilted, forest_radius, far_res })
++        Ok(Scene { bytes, trees, upright, tilted, forest_radius, far_res, widths })
++    }
++
++    /// PGMaps stores an independent horizontal scale after the common pack's mask.
++    pub fn has_widths(&self) -> bool { self.widths.is_some() }
++
++    pub fn width_scale(&self, index: usize, height_scale: f32) -> f32 {
++        self.widths.as_ref().map_or(height_scale, |values| values[index])
+     }
+ 
+     /// Every upright plant: the trees first (`..self.trees`), then shrubs and other small ones.
+diff --git a/harness/src/shaders/common.wgsl b/harness/src/shaders/common.wgsl
+index 446b98a36f90d13c7f4864e1f5285569f9f0326f..bf9c070c58962ce32480b347458d8ccbbe0408f1 100644
+--- a/harness/src/shaders/common.wgsl
++++ b/harness/src/shaders/common.wgsl
+@@ -18,11 +18,24 @@ struct Frame {
+     sun_dir: vec4f,      // xyz towards the sun, w = its intensity
+     params: vec4f,       // x exposure, y haze (1 = clear day), z radius of the grown forest (m), w half the terrain's size (m)
+     size: vec4f,         // xy the picture's size in pixels, zw one over it
+-    counters: vec4u,     // x frame number, y frames the camera has stood still, z plants in the scene, w debug view (0 = the picture)
++    counters: vec4u,     // frame number, frames still, scene plants, debug view
++    viewing_gap: vec4f,  // x/z direction, half angle (radians), length (metres)
++    weather: vec4f,      // cloud share, snow on the ground, extinction per metre, wind m/s
++    style: vec4u,       // x: PGMaps scene
+ }
+ 
+ const PI: f32 = 3.14159265;
+ 
++fn gap_hides(frame: Frame, position: vec3f, reach: f32) -> bool {
++    if (frame.viewing_gap.w <= 0.0) { return false; }
++    let offset = position.xz - frame.cam_pos.xz;
++    let distance = length(offset);
++    if (distance > frame.viewing_gap.w) { return false; }
++    if (distance <= max(0.5, reach)) { return true; }
++    let limit = frame.viewing_gap.z + asin(clamp(reach / distance, 0.0, 1.0));
++    return dot(offset, frame.viewing_gap.xy) >= distance * cos(limit);
++}
++
+ // ---------------------------------------------------------------- hashing / random
+ fn pcg(v: u32) -> u32 {
+     let state = v * 747796405u + 2891336453u;
+@@ -125,6 +138,15 @@ fn sky_color(frame: Frame, d: vec3f) -> vec3f {
+         c = mix(c, cloud, cover * 0.95);
+     }
+     if (dot(d, L) > 0.99995) { c += vec3f(60.0, 52.0, 40.0); }
++    if (frame.style.x != 0u) {
++        let haze_light = clamp(0.27 + 1.25 * L.y, 0.036, 1.0);
++        let clear = mix(horizon, zenith, pow(max(y, 0.0), 0.5));
++        let clouded = mix(vec3f(0.53, 0.61, 0.70), c, 0.4);
++        c = mix(clear, clouded, frame.weather.x) * haze_light;
++        if (dot(d, L) > 0.99995 && L.y > 0.0) {
++            c += vec3f(60.0, 52.0, 40.0) * (1.0 - frame.weather.x);
++        }
++    }
+     return c;
+ }
+ 
+@@ -136,6 +158,10 @@ fn haze_color(frame: Frame, d: vec3f) -> vec3f {
+ // Aerial perspective over a surface `t` metres away along `d`: every lit surface ends with this.
+ fn apply_haze(frame: Frame, col: vec3f, d: vec3f, t: f32) -> vec3f {
+     let beta = (vec3f(5.8e-6, 13.5e-6, 33.1e-6) + 2.0e-6) * frame.params.y;
++    if (frame.style.x != 0u) {
++        let transmittance = exp(-frame.weather.z * t);
++        return mix(sky_color(frame, normalize(vec3f(d.x, 0.045, d.z))), col, transmittance);
++    }
+     let T = exp(-beta * t);
+     return col * T + haze_color(frame, d) * (1.0 - T);
+ }
+diff --git a/harness/src/techniques/forest/far_gbuf.wgsl b/harness/src/techniques/forest/far_gbuf.wgsl
+index 7fbed4ecbe2fbf6e2101b5867814af788cd9d633..1b717f510b25f98c90f4cac40b54d2668dd45cdc 100644
+--- a/harness/src/techniques/forest/far_gbuf.wgsl
++++ b/harness/src/techniques/forest/far_gbuf.wgsl
+@@ -41,7 +41,7 @@ fn fs_gbuf(@builtin(position) pos: vec4f) -> FarOut {
+     var o: FarOut;
+     o.a = textureSampleLevel(atlas_albedo, atlas_sampler, at, layer, v.lod);
+     let n = oct_decode(textureSampleLevel(atlas_normal, atlas_sampler, at, layer, v.lod).rg * 2.0 - 1.0);
+-    o.n = vec4f(normalize(to_world(v.cs, n)), 0.0);
++    o.n = vec4f(normalize(to_world(v.cs, n / vec3f(t.width, t.scale, t.width))), 0.0);
+     o.v = textureSampleLevel(atlas_vis, atlas_sampler, at, layer, clamp(v.lod - 1.0, 0.0, max(info.atlas.w - 2.0, 0.0)));
+     // (the record keeps the variant and the tint seed; these scenes have no dryness)
+     o.id = vec2u(v.vid | (t.seed << 8u), 1u | (3u << 4u));
+diff --git a/harness/src/techniques/forest/light.wgsl b/harness/src/techniques/forest/light.wgsl
+index b5ec366b1ea10b4b42b25074081b819029c22096..0348a6508109f1b8efa9d298de90e2ebf60be769 100644
+--- a/harness/src/techniques/forest/light.wgsl
++++ b/harness/src/techniques/forest/light.wgsl
+@@ -96,6 +96,24 @@ fn traced_share(t: f32) -> f32 {
+ struct Lit {
+     @location(0) colour: vec4f,
+ }
++// PGMaps supplies classified ground. Noise adds material variation within a class.
++fn pgmaps_ground(world: vec3f, slope: f32, cover: f32, category: u32, age: f32) -> vec3f {
++    var soil = vec3f(0.13, 0.105, 0.068);
++    switch category {
++        case 1u: { soil = vec3f(0.105, 0.136, 0.051); }
++        case 2u: { soil = vec3f(0.085, 0.14, 0.039); }
++        case 3u: { soil = vec3f(0.135, 0.173, 0.052); }
++        case 4u: { soil = vec3f(0.21, 0.194, 0.173); }
++        case 6u: { soil = mix(vec3f(0.24, 0.15, 0.071), vec3f(0.11, 0.155, 0.049), age); }
++        case 7u: { soil = mix(vec3f(0.060, 0.046, 0.033), vec3f(0.135, 0.14, 0.055), age); }
++        case 8u: { soil = vec3f(0.265, 0.229, 0.179); } // road
++        default: {}
++    }
++    let texture = 0.8 + 0.29 * vnoise(world.xz * 0.55) + 0.11 * vnoise(world.xz * 4.7);
++    let snow = frame.weather.y * (1.0 - smoothstep(0.12, 0.52, slope)) * (1.0 - 0.76 * cover);
++    return mix(soil * texture, vec3f(0.69, 0.75, 0.79), snow);
++}
++
+ 
+ @fragment
+ fn fs(@builtin(position) fc: vec4f) -> Lit {
+@@ -132,7 +150,18 @@ fn fs(@builtin(position) fc: vec4f) -> Lit {
+         alb = mix(alb, vec3f(0.035, 0.065, 0.02), m.a);
+         alb = mix(alb, vec3f(0.20, 0.19, 0.18), max(smoothstep(0.3, 0.55, slope), smoothstep(1250.0, 1450.0, alt)));
+         alb = mix(alb, vec3f(0.85), smoothstep(1650.0, 1800.0, alt) * (1.0 - smoothstep(0.45, 0.75, slope)));
+-        let cover = m.r;
++        var cover = m.r;
++        var water = g.water;
++        if (fu.mode.w != 0u) {
++            let size = vec2f(textureDimensions(far_mask));
++            let texel = vec2i(clamp((world.xz / (2.0 * frame.params.w) + 0.5) * size, vec2f(0.0), size - 1.0));
++            let material = textureLoad(far_mask, texel, 0);
++            let category = u32(round(material.g * 255.0));
++            cover = material.r;
++            if (category == 5u || category == 8u || gap_hides(frame, world, 0.0)) { cover = 0.0; }
++            if (category != 5u) { water = 0.0; }
++            alb = pgmaps_ground(world, slope, cover, category, material.b);
++        }
+         let ndl = dot(n, L);
+         let inside = r2 < frame.params.z * frame.params.z * 1.02;
+         var sun = 1.0 - 0.8 * cover;
+@@ -173,13 +202,28 @@ fn fs(@builtin(position) fc: vec4f) -> Lit {
+         let sky_up = vec3f(0.13, 0.20, 0.36);
+         let ground = vec3f(0.05, 0.06, 0.035);
+         var col = alb / PI * E * max(ndl, 0.0) * sh + alb * mix(ground, sky_up, n.y * 0.5 + 0.5) * ao;
+-        if (g.water > 0.02) {
++        if (fu.mode.w != 0u && cover > 0.0) {
++            // Inventory closure covers more of the view when the eye grazes the crown tops.
++            // Individual impostors still provide depth and the silhouette of the skyline.
++            let grazing = clamp(abs(dot(n, d)), 0.17, 1.0);
++            crown_share = smoothstep(380.0, 1100.0, t) * (1.0 - pow(1.0 - cover, 1.0 / grazing));
++            let texture = 0.62 + 0.54 * vnoise(world.xz * 0.31) + 0.24 * vnoise(world.xz * 0.095);
++            let canopy = mix(vec3f(0.037, 0.064, 0.019) * texture, vec3f(0.29, 0.37, 0.31), 0.43 * frame.weather.y);
++            crown_col = canopy * (sky_up + E / PI * (0.23 + 0.77 * max(ndl, 0.0)));
++        }
++        if (water > 0.02) {
+             let up = vec3f(0.0, 1.0, 0.0);
+             let cosv = max(dot(-d, up), 0.0);
+             let F = 0.02 + 0.98 * pow(1.0 - cosv, 5.0);
+             let deep = vec3f(0.02, 0.045, 0.05) * (E.g * max(L.y, 0.0) / PI + 0.2);
+-            let shallow = smoothstep(0.02, 0.6, g.water);
+-            col = mix(col, mix(deep, sky_color(frame, reflect(d, up)), F), shallow);
++            let shallow = smoothstep(0.02, 0.6, water);
++            var reflected_up = up;
++            if (fu.mode.w != 0u) {
++                let ripple = 0.009 * sqrt(frame.weather.w);
++                reflected_up = normalize(up + vec3f(ripple * (vnoise(world.xz * 1.1) - 0.5), 0.0,
++                    ripple * (vnoise(world.zx * 1.7) - 0.5)));
++            }
++            col = mix(col, mix(deep, sky_color(frame, reflect(d, reflected_up)), F), shallow);
+             crown_share *= 1.0 - shallow;
+         }
+         col = mix(col, crown_col, crown_share);
+diff --git a/harness/src/techniques/forest/march.wgsl b/harness/src/techniques/forest/march.wgsl
+index a50f7da17d0cc4eddb50cd1c159a364ea5ff59a2..8a78daf57283bb1ae8e5d890967e913c214da255 100644
+--- a/harness/src/techniques/forest/march.wgsl
++++ b/harness/src/techniques/forest/march.wgsl
+@@ -37,8 +37,8 @@ fn arc(n: vec3f, v: vec3f) -> vec3f {
+     return v * n.y + cross(a, v) + a * (dot(a, v) / (1.0 + n.y));
+ }
+ 
+-struct Placed { rot: mat3x3f, scale: f32 }
+-fn place(packed: u32, tilt: vec2f) -> Placed {
++struct Placed { rot: mat3x3f, scale: vec3f }
++fn place(packed: u32, tilt: vec2f, size: vec2f) -> Placed {
+     let yaw = f32(packed & 0xFFFFu) * (2.0 * PI / 65536.0);
+     let scale = f32(packed >> 16u) * (4.0 / 65535.0);
+     let c = cos(yaw);
+@@ -52,7 +52,7 @@ fn place(packed: u32, tilt: vec2f) -> Placed {
+         y_axis = n;
+         z_axis = arc(n, z_axis);
+     }
+-    return Placed(mat3x3f(x_axis, y_axis, z_axis), scale);
++    return Placed(mat3x3f(x_axis, y_axis, z_axis), select(vec3f(scale), size.xyx, size.x > 0.0));
+ }
+ 
+ fn box_corner(vi: u32) -> vec3f {
+@@ -75,12 +75,13 @@ struct PlantIn {
+     @location(2) data: u32,
+     @location(3) tilt: vec2f,
+     @location(4) plant: u32,
++    @location(5) size: vec2f,
+ }
+ 
+ fn plant_out(p: PlantIn) -> VsOut {
+     let vid = p.data & 0xFFu;
+     let info = variants[vid];
+-    let pl = place(p.packed, p.tilt);
++    let pl = place(p.packed, p.tilt, p.size);
+     let cam = frame.cam_pos.xyz;
+     let center_w = p.pos + pl.rot * (info.center_radius.xyz * pl.scale);
+     let dist = distance(cam, center_w);
+@@ -90,11 +91,11 @@ fn plant_out(p: PlantIn) -> VsOut {
+     o.y_axis = pl.rot[1];
+     o.z_axis = pl.rot[2];
+     o.ids = vec3u(vid, p.data, p.plant);
+-    var gone = false;
++    var gone = gap_hides(frame, p.pos, (info.bmax.x - info.bmin.x) * pl.scale.x * 0.5);
+     // the far field's tree (its test, on the scale its record holds)
+     if (info.bmax.w > 0.5) {
+-        let wq = 2.0 * info.frame.x * far_scale(pl.scale) / (dist * frame.cam_up.w);
+-        gone = in_far_field(wq, (p.data >> 8u) & 0x1FFFu);
++        let wq = 2.0 * info.frame.x * far_scale(max(pl.scale.x, pl.scale.y)) / (dist * frame.cam_up.w);
++        gone = gone || in_far_field(wq, (p.data >> 8u) & 0x1FFFu);
+     }
+     // the mesh's share of the plant's pixels (rt.glsl meshFade); all of them: no box
+     var fade = 0.0;
+@@ -107,7 +108,7 @@ fn plant_out(p: PlantIn) -> VsOut {
+     if (fu.thin.x > 0.5 && info.bmax.w > 0.5) {
+         gone = gone || rnd01(pcg(p.plant * 7919u + 5u)) >= 1.0 - smoothstep(fu.thin.y, fu.thin.z, dist);
+     }
+-    o.misc = vec4f(pl.scale, dist, fade, 0.0);
++    o.misc = vec4f(pl.scale.x, dist, fade, pl.scale.y);
+     o.clip = vec4f(0.0, 0.0, 0.0, select(1.0, 0.0, gone));
+     return o;
+ }
+@@ -122,7 +123,7 @@ fn vs_box(p: PlantIn) -> VsOut {
+     let info = variants[o.ids.x];
+     let q = mix(info.bmin.xyz, info.bmax.xyz, box_corner(p.vi));
+     let rot = mat3x3f(o.x_axis, o.y_axis, o.z_axis);
+-    o.clip = frame.view_proj * vec4f(p.pos + rot * (q * o.misc.x) - frame.cam_pos.xyz, 1.0);
++    o.clip = frame.view_proj * vec4f(p.pos + rot * (q * o.misc.xwx) - frame.cam_pos.xyz, 1.0);
+     return o;
+ }
+ 
+@@ -134,11 +135,11 @@ fn vs_rect(p: PlantIn) -> VsOut {
+         return o;
+     }
+     let info = variants[o.ids.x];
+-    let scale = o.misc.x;
++    let scale = o.misc.xwx;
+     let corner = vec2f(f32(p.vi & 1u), f32(p.vi >> 1u)) * 2.0 - 1.0;
+-    let half = 0.5 * (info.bmax.xyz - info.bmin.xyz);
+-    let mid = 0.5 * (info.bmax.xyz + info.bmin.xyz);
+-    let to_cam = o.origin - mid;
++    let half = 0.5 * (info.bmax.xyz - info.bmin.xyz) * scale;
++    let mid = 0.5 * (info.bmax.xyz + info.bmin.xyz) * scale;
++    let to_cam = o.origin * scale - mid;
+     let dist = length(to_cam);
+     let v = to_cam / dist;
+     let depth = dot(abs(v), half);
+@@ -151,7 +152,7 @@ fn vs_rect(p: PlantIn) -> VsOut {
+     let ext = vec2f(dot(abs(b.r), half), dot(abs(b.u), half)) * grow + vec2f(1.5 * frame.cam_up.w * dist);
+     let q = mid + b.r * (corner.x * ext.x) + b.u * (corner.y * ext.y);
+     let rot = mat3x3f(o.x_axis, o.y_axis, o.z_axis);
+-    o.clip = frame.view_proj * vec4f(p.pos + rot * (q * scale) - frame.cam_pos.xyz, 1.0);
++    o.clip = frame.view_proj * vec4f(p.pos + rot * q - frame.cam_pos.xyz, 1.0);
+     return o;
+ }
+ 
+@@ -287,7 +288,7 @@ fn fs(v: VsOut) -> MarchOut {
+     let info = variants[v.ids.x];
+     let px = vec2u(v.clip.xy);
+     let plant = v.ids.z;
+-    let scale = v.misc.x;
++    let scale = v.misc.xwx;
+     let rot = mat3x3f(v.x_axis, v.y_axis, v.z_axis);
+ 
+     let dir = normalize(ray_through(v.clip.xy + fu.jit.xy));
+@@ -314,7 +315,7 @@ fn fs(v: VsOut) -> MarchOut {
+     m.n = info.atlas.z;
+     m.res = info.res.xy;
+     m.uv_scale = info.atlas.xy;
+-    let texel = 2.0 * info.frame.x * scale / m.res.x;
++    let texel = 2.0 * info.frame.x * max(scale.x, scale.y) / m.res.x;
+     let lod_exact = log2(max(t0 * frame.cam_up.w / texel, 1e-6));
+     m.lod = clamp(lod_exact + LOD_BIAS, 0.0, info.atlas.w - 1.0);
+     m.march_lod = floor(m.lod + 0.5);
+@@ -327,7 +328,7 @@ fn fs(v: VsOut) -> MarchOut {
+     let auv = atlas_uv(m, cell, h.uv);
+     var out: MarchOut;
+     out.a = textureSampleLevel(atlas_albedo, atlas_sampler, auv, m.layer, m.lod);
+-    out.n = vec4f(normalize(rot * oct_decode(textureSampleLevel(atlas_normal, atlas_sampler, auv, m.layer, m.lod).rg * 2.0 - 1.0)), 0.0);
++    out.n = vec4f(normalize(rot * (oct_decode(textureSampleLevel(atlas_normal, atlas_sampler, auv, m.layer, m.lod).rg * 2.0 - 1.0) / scale)), 0.0);
+     out.v = textureSampleLevel(atlas_vis, atlas_sampler, auv, m.layer, clamp(m.lod - 1.0, 0.0, max(info.atlas.w - 2.0, 0.0)));
+     out.id = vec2u(v.ids.y, KIND_IMPOSTOR | (BAND_MARCH << 4u));
+     out.depth = depth_of(dir, h.t);
+diff --git a/harness/src/techniques/forest/mesh.wgsl b/harness/src/techniques/forest/mesh.wgsl
+index b45adcbc9a5e2f1b9e3da4ff18b8e85a14026f8d..c93cb8c6f186adc77ac43159ef2a0477d0409c3f 100644
+--- a/harness/src/techniques/forest/mesh.wgsl
++++ b/harness/src/techniques/forest/mesh.wgsl
+@@ -26,7 +26,7 @@ struct TreeRec {
+     data: u32,
+     plant: u32,
+     first_part: u32,
+-    pad: u32,
++    width: f32,
+ }
+ 
+ @group(0) @binding(0) var<uniform> frame: Frame;
+@@ -155,21 +155,22 @@ fn vs_mesh(v: MeshIn) -> MeshOut {
+     let n_obj = oct_decode((vec2f(v.packed.xy) - 128.0) / 127.0);
+     let n_plant = vec3f(dot(part.m0.xyz, n_obj), dot(part.m1.xyz, n_obj), dot(part.m2.xyz, n_obj));
+     let rot = plant_rot(tree.yaw, vec2f(tree.up_x, tree.up_z));
+-    let world = tree.pos + rot * (p_plant * tree.scale);
+-    let centre_w = tree.pos + rot * (info.center_radius.xyz * tree.scale);
++    let dimensions = vec3f(tree.width, tree.scale, tree.width);
++    let world = tree.pos + rot * (p_plant * dimensions);
++    let centre_w = tree.pos + rot * (info.center_radius.xyz * dimensions);
+     let to_cam = frame.cam_pos.xyz - centre_w;
+     let dist = length(to_cam);
+     var o: MeshOut;
+     o.clip = frame.view_proj * vec4f(world - frame.cam_pos.xyz, 1.0);
+     o.rel = world - frame.cam_pos.xyz;
+-    o.normal = rot * normalize(n_plant);
++    o.normal = rot * normalize(n_plant / dimensions);
+     o.uv = v.uv;
+     o.p_plant = p_plant;
+     o.cover = f32(v.packed.w) / 255.0;
+     o.ids = vec4u(v.packed.z, tree.data, tree.plant, v.inst.y - tree.first_part);
+     o.fade = tree.fade;
+-    o.view_plant = (to_cam / dist) * rot;
+-    o.scale_dist = vec2f(tree.scale, dist);
++    o.view_plant = normalize((to_cam * rot) / dimensions);
++    o.scale_dist = vec2f(max(tree.width, tree.scale), dist);
+     o.index = v.index;
+     return o;
+ }
+@@ -270,6 +271,20 @@ fn mesh_color(v: MeshOut) -> MeshMat {
+         nrm_tex = bn.rgb;
+         ao = pow(bn.b, 1.5);
+     }
++    if (fu.mode.w != 0u) {
++        let woody = select(f32(leaf_id) / 63.0, 0.0, leaf);
++        let palette = mix(info.leaf_tint.rgb, info.bark_tint.rgb, woody);
++        var detail = 0.88 + 0.24 * vnoise(v.p_plant.xz * 4.0 + vec2f(v.p_plant.y * 3.0));
++        if (v.uv.x >= 0.0) {
++            opacity = select(0.0, 1.0, ca.a >= 0.45);
++            detail = 0.66 + 0.5 * ca.r / max(ca.a, 0.001);
++        }
++        albedo = palette * tree_tint(seed, select(0.0, 1.0, leaf)) * detail;
++        ao = select(0.85, 0.95, leaf);
++        trans = select(vec3f(0.0), albedo * info.trans.rgb, leaf);
++        nrm_tex = vec3f(0.5, 0.5, 1.0);
++        glossy = false;
++    }
+     // normal map (DirectX convention); the back of a leaf sees the mirrored bumps
+     let xy = nrm_tex.rg * 2.0 - 1.0;
+     let z = sqrt(max(1.0 - dot(xy, xy), 0.0));
+diff --git a/harness/src/techniques/forest/near.rs b/harness/src/techniques/forest/near.rs
+index b58e9c01a17684887fe01cd159035b6123e9bf17..add5692530fa7445b6e226af7a0332b98d2f6059 100644
+--- a/harness/src/techniques/forest/near.rs
++++ b/harness/src/techniques/forest/near.rs
+@@ -28,7 +28,7 @@ struct TreeRec {
+     data: u32,
+     plant: u32,
+     first_part: u32,
+-    pad: u32,
++    width: f32,
+ }
+ 
+ #[repr(C)]
+@@ -175,7 +175,8 @@ impl Meshes {
+     #[allow(clippy::type_complexity)]
+     fn load(ctx: &Ctx, world: &World) -> (Vec<Option<VariantMeshes>>, Vec<Bucket>, Vec<[f32; 12]>, Vec<(f32, f32)>, f64, wgpu::BindGroupLayout) {
+         let d = &ctx.device;
+-        let pack = data::url_param("pack").unwrap_or_else(|| "temperate8".into());
++        let pack = if world.scene.has_widths() { "pgmaps".into() }
++            else { data::url_param("pack").unwrap_or_else(|| "temperate8".into()) };
+         let base = format!("packs/{pack}/");
+         let mat_sampler = d.create_sampler(&wgpu::SamplerDescriptor {
+             label: Some("forest materials"),
+@@ -217,6 +218,30 @@ impl Meshes {
+             t.create_view(&Default::default())
+         };
+         let dummies = [dummy([128, 128, 128, 255]), dummy([128, 128, 255, 255]), dummy([110, 90, 70, 255]), dummy([128, 128, 255, 255])];
++        // All PGMaps drawings sample one generated sheet of bough and leaf coverage.
++        let spray = if world.scene.has_widths() {
++            data::fetch_sync("packs/pgmaps/spray.bin").ok().and_then(|bytes| {
++                if bytes.len() < 16 || &bytes[..4] != b"SISP" { return None; }
++                let width = u32::from_le_bytes(bytes[8..12].try_into().ok()?);
++                let height = u32::from_le_bytes(bytes[12..16].try_into().ok()?);
++                if width == 0 || height == 0 || width > 1024 || height > 1024
++                    || bytes.len() != 16 + (width * height * 4) as usize { return None; }
++                let size = wgpu::Extent3d { width, height, depth_or_array_layers: 1 };
++                let texture = d.create_texture(&wgpu::TextureDescriptor {
++                    label: Some("PGMaps generated foliage"), size, mip_level_count: 1, sample_count: 1,
++                    dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba8Unorm,
++                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
++                    view_formats: &[],
++                });
++                ctx.queue.write_texture(
++                    wgpu::TexelCopyTextureInfo { texture: &texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
++                    &bytes[16..],
++                    wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(width * 4), rows_per_image: Some(height) },
++                    size,
++                );
++                Some(texture.create_view(&Default::default()))
++            })
++        } else { None };
+         let mut meshes: Vec<Option<VariantMeshes>> = Vec::new();
+         let mut buckets: Vec<Bucket> = Vec::new();
+         let mut part_recs: Vec<[f32; 12]> = Vec::new();
+@@ -293,6 +318,7 @@ impl Meshes {
+                     }
+                     Err(e) => web_sys::console::warn_1(&JsValue::from_str(&format!("forest: {e}: flat colours instead"))),
+                 }
++                if spray.is_some() { views[0] = spray.clone(); }
+                 let view = |k: usize| wgpu::BindGroupEntry { binding: k as u32, resource: wgpu::BindingResource::TextureView(views[k].as_ref().unwrap_or(&dummies[k])) };
+                 let bg = d.create_bind_group(&wgpu::BindGroupDescriptor {
+                     label: Some("forest materials"),
+@@ -313,9 +339,9 @@ impl Meshes {
+     /// forest's variant table and uniform block (forest/shared.wgsl); `shader` the mesh shader's source.
+     pub fn new(ctx: &Ctx, world: &World, info_buf: &wgpu::Buffer, fu_buf: &wgpu::Buffer, shader: &str) -> Self {
+         let d = &ctx.device;
+-        let t0 = web_sys::window().and_then(|w| w.performance()).map_or(0.0, |p| p.now());
++        let t0 = crate::now();
+         let (meshes, buckets, part_recs, species, megabytes, mat_layout) = Self::load(ctx, world);
+-        let load_ms = web_sys::window().and_then(|w| w.performance()).map_or(0.0, |p| p.now()) - t0;
++        let load_ms = crate::now() - t0;
+         let parts_buf = ctx.buffer_with("forest mesh parts", wgpu::BufferUsages::STORAGE, bytemuck::cast_slice(&part_recs));
+         let trees_buf = d.create_buffer(&wgpu::BufferDescriptor { label: Some("forest mesh trees"), size: (MAX_TREES * std::mem::size_of::<TreeRec>()) as u64, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+         let part_inst_cap = 1 << 20;
+@@ -466,35 +492,39 @@ impl Meshes {
+                 let p = &tilted[i - upright.len()];
+                 (Vec3::from(p.pos), p.scale, p.yaw, p.up_x, p.up_z, p.data)
+             };
++            let width = world.scene.width_scale(i, scale);
++            let axes = Vec3::new(width, scale, width);
++            let extent = scale.max(width);
+             let vi = variant_of(data);
+             let Some(vm) = meshes[vi].as_ref() else { return };
+             let v = &world.variants[vi];
+-            if (pos - cam).length_squared() > (far * v.lod_scale + 2.0 * v.radius * scale + 2.0).powi(2) || trees.len() >= MAX_TREES {
++            if frame.gap_hides(pos, (v.bmax.x - v.bmin.x) * width * 0.5) { return; }
++            if (pos - cam).length_squared() > (far * v.lod_scale + 2.0 * v.radius * extent + 2.0).powi(2) || trees.len() >= MAX_TREES {
+                 return;
+             }
+             let rot = plant_rot(yaw, up_x, up_z);
+-            let centre = pos + rot * (v.center * scale);
++            let centre = pos + rot * (v.center * axes);
+             let d = centre.distance(cam);
+             let fade = band_fade(lod, band, d / v.lod_scale.max(1e-3));
+             if fade <= 0.0 {
+                 return;
+             }
+-            let r_tree = v.radius * scale;
++            let r_tree = v.radius * extent;
+             let inside = frame.planes.iter().map(|p| p.truncate().dot(centre) + p.w).fold(f32::MAX, f32::min);
+             if inside < -r_tree {
+                 return;
+             }
+             let whole = inside >= r_tree;
+             let slot = trees.len() as u32;
+-            trees.push(TreeRec { pos: pos.to_array(), scale, yaw, up_x, up_z, fade, data, plant: pi, first_part: vm.first_part, pad: 0 });
++            trees.push(TreeRec { pos: pos.to_array(), scale, yaw, up_x, up_z, fade, data, plant: pi, first_part: vm.first_part, width });
+             for (kk, part) in vm.parts.iter().enumerate() {
+-                let c = pos + rot * (part.centre * scale);
+-                let r = part.radius * scale;
++                let c = pos + rot * (part.centre * axes);
++                let r = part.radius * extent;
+                 if !whole && !frame.sphere_visible(c, r) {
+                     continue;
+                 }
+                 let dd = (c.distance(cam) - r).max(0.05);
+-                let allowed = k * dd * frame.pixel_angle / (part.scale * scale).max(1e-6);
++                let allowed = k * dd * frame.pixel_angle / (part.scale * extent).max(1e-6);
+                 let levels = &vm.levels[part.first_level as usize..(part.first_level + part.level_count) as usize];
+                 let mut pick = levels[0].1;
+                 for l in levels {
+diff --git a/harness/src/techniques/forest/shared.wgsl b/harness/src/techniques/forest/shared.wgsl
+index 7d8fabc3ae7c09f4b034a0fc131954735b62f0b8..15d802183aca8bdbaae00c98a08cfeafa0bb87f2 100644
+--- a/harness/src/techniques/forest/shared.wgsl
++++ b/harness/src/techniques/forest/shared.wgsl
+@@ -66,6 +66,7 @@ fn band_fade(centre: f32, width: f32, d: f32) -> f32 {
+ // The far field's own test (tf_far_core.wgsl in_far_field), judged from the scale its 8 byte
+ // record holds: the nearer bands leave a tree to it exactly when it takes the tree.
+ fn far_scale(s: f32) -> f32 {
++    if (fu.mode.w != 0u) { return s; }
+     return fu.hand.z + clamp(floor((s - fu.hand.z) / fu.hand.w + 0.5), 0.0, 63.0) * fu.hand.w;
+ }
+ fn in_far_field(wpx: f32, seed: u32) -> bool {
+diff --git a/harness/src/techniques/near/data.rs b/harness/src/techniques/near/data.rs
+index 458216da302de8c4c59bb2a01226a1a4bae05953..2ba35ab827605a132293ede44e0f4a6131188770 100644
+--- a/harness/src/techniques/near/data.rs
++++ b/harness/src/techniques/near/data.rs
+@@ -29,10 +29,11 @@ pub fn fetch_sync(url: &str) -> Result<Vec<u8>, String> {
+     if let Some(map) = js_sys::Reflect::get(&js_sys::global(), &JsValue::from_str("siFiles")).ok().and_then(|m| m.dyn_into::<js_sys::Map>().ok()) {
+         let key = JsValue::from_str(url);
+         if let Ok(a) = map.get(&key).dyn_into::<js_sys::Uint8Array>() {
+-            map.delete(&key);
++            if !url.starts_with("packs/pgmaps/") { map.delete(&key); }
+             return Ok(a.to_vec());
+         }
+     }
++    if url.starts_with("packs/pgmaps/") { return Err(format!("Missing prepared mesh: {url}")); }
+     let f = js_sys::Function::new_with_args(
+         "url",
+         "var x = new XMLHttpRequest(); x.open('GET', url, false); x.overrideMimeType('text/plain; charset=x-user-defined'); x.send();
+diff --git a/harness/src/techniques/shadows/build.rs b/harness/src/techniques/shadows/build.rs
+index 72bfe43da6357e5131784d0530a10652722304c0..2e6214f24e7d8a7b1aa0e40b235fed4cb6ea82a0 100644
+--- a/harness/src/techniques/shadows/build.rs
++++ b/harness/src/techniques/shadows/build.rs
+@@ -33,10 +33,11 @@ impl Boxes<'_> {
+         let p = &self.inst[i];
+         let v = &self.variants[variant_of(p.data)];
+         let yaw = (p.yaw_scale & 0xFFFF) as f32 * (std::f32::consts::TAU / 65536.0);
+-        let scale = (p.yaw_scale >> 16) as f32 * (4.0 / 65535.0);
++        let packed = (p.yaw_scale >> 16) as f32 * (4.0 / 65535.0);
++        let [width, height] = if p.size[0] > 0.0 { p.size } else { [packed; 2] };
+         if p.tilt != [0, 0] {
+             // lying on a slope: the sphere around its base that holds the box however it is turned
+-            let far = v.bmin.abs().max(v.bmax.abs()).length() * scale + MARGIN;
++            let far = v.bmin.abs().max(v.bmax.abs()).length() * width.max(height) + MARGIN;
+             return ([p.pos[0] - far, p.pos[1] - far, p.pos[2] - far], [p.pos[0] + far, p.pos[1] + far, p.pos[2] + far]);
+         }
+         let (s, c) = yaw.sin_cos();
+@@ -48,8 +49,8 @@ impl Boxes<'_> {
+             hi = [hi[0].max(wx), hi[1].max(wz)];
+         }
+         (
+-            [p.pos[0] + lo[0] * scale - MARGIN, p.pos[1] + v.bmin.y * scale - MARGIN, p.pos[2] + lo[1] * scale - MARGIN],
+-            [p.pos[0] + hi[0] * scale + MARGIN, p.pos[1] + v.bmax.y * scale + MARGIN, p.pos[2] + hi[1] * scale + MARGIN],
++            [p.pos[0] + lo[0] * width - MARGIN, p.pos[1] + v.bmin.y * height - MARGIN, p.pos[2] + lo[1] * width - MARGIN],
++            [p.pos[0] + hi[0] * width + MARGIN, p.pos[1] + v.bmax.y * height + MARGIN, p.pos[2] + hi[1] * width + MARGIN],
+         )
+     }
+ 
+diff --git a/harness/src/techniques/shadows/build.wgsl b/harness/src/techniques/shadows/build.wgsl
+index 14ca7407e47ffbc71c0b5ed5359ac8d6614f095d..b3b75a847e54d345656e6478448c9d4088cf8ea9 100644
+--- a/harness/src/techniques/shadows/build.wgsl
++++ b/harness/src/techniques/shadows/build.wgsl
+@@ -41,14 +41,17 @@ struct Box {
+ 
+ // Plant i's box in the world (build.rs Boxes::get).
+ fn plant_box(i: u32) -> Box {
+-    let k = i * 6u;
++    let k = i * 8u;
+     let pos = vec3f(bitcast<f32>(inst[k]), bitcast<f32>(inst[k + 1u]), bitcast<f32>(inst[k + 2u]));
+     let packed = inst[k + 3u];
+     let info = variants[inst[k + 4u] & 0xFFu];
+     let scale = f32(packed >> 16u) * (4.0 / 65535.0);
++    let size = vec2f(bitcast<f32>(inst[k + 6u]), bitcast<f32>(inst[k + 7u]));
++    let width = select(scale, size.x, size.x > 0.0);
++    let height = select(scale, size.y, size.y > 0.0);
+     let m = B.grid.w;
+     if (inst[k + 5u] != 0u) {
+-        let far = length(max(abs(info.bmin.xyz), abs(info.bmax.xyz))) * scale + m;
++        let far = length(max(abs(info.bmin.xyz), abs(info.bmax.xyz))) * max(width, height) + m;
+         return Box(pos - vec3f(far), pos + vec3f(far));
+     }
+     let yaw = f32(packed & 0xFFFFu) * (2.0 * PI / 65536.0);
+@@ -63,7 +66,7 @@ fn plant_box(i: u32) -> Box {
+         lo = min(lo, w);
+         hi = max(hi, w);
+     }
+-    return Box(vec3f(pos.x + lo.x * scale - m, pos.y + info.bmin.y * scale - m, pos.z + lo.y * scale - m), vec3f(pos.x + hi.x * scale + m, pos.y + info.bmax.y * scale + m, pos.z + hi.y * scale + m));
++    return Box(vec3f(pos.x + lo.x * width - m, pos.y + info.bmin.y * height - m, pos.z + lo.y * width - m), vec3f(pos.x + hi.x * width + m, pos.y + info.bmax.y * height + m, pos.z + hi.y * width + m));
+ }
+ 
+ // The cells a box covers: xy the first, zw the last; z < x when it lies off the grid.
+diff --git a/harness/src/techniques/shadows/resolve.wgsl b/harness/src/techniques/shadows/resolve.wgsl
+index c00cd6da759dcee24de337e4afa868baac856cf5..b20a84e22dfc69a747a105e1bc6cbd55556b44ec 100644
+--- a/harness/src/techniques/shadows/resolve.wgsl
++++ b/harness/src/techniques/shadows/resolve.wgsl
+@@ -215,14 +215,14 @@ fn arc(n: vec3f, v: vec3f) -> vec3f {
+ // overlaps, and this is what makes it count once.
+ struct Plant {
+     pos: vec3f,
+-    scale: f32,
++    scale: vec3f,
+     rot: mat3x3f,
+     data: u32,
+ }
+ 
+ // Plant `ti`'s record: where it stands and how it is turned (the G-buffer pass's own unpacking).
+ fn plant(ti: u32) -> Plant {
+-    let k = ti * 6u;
++    let k = ti * 8u;
+     let packed = inst[k + 3u];
+     let tilt_bits = inst[k + 5u];
+     let yaw = f32(packed & 0xFFFFu) * (2.0 * PI / 65536.0);
+@@ -241,7 +241,9 @@ fn plant(ti: u32) -> Plant {
+     }
+     var p: Plant;
+     p.pos = vec3f(bitcast<f32>(inst[k]), bitcast<f32>(inst[k + 1u]), bitcast<f32>(inst[k + 2u]));
+-    p.scale = f32(packed >> 16u) * (4.0 / 65535.0);
++    let scale = f32(packed >> 16u) * (4.0 / 65535.0);
++    let size = vec2f(bitcast<f32>(inst[k + 6u]), bitcast<f32>(inst[k + 7u]));
++    p.scale = select(vec3f(scale), size.xyx, size.x > 0.0);
+     p.rot = mat3x3f(x_axis, y_axis, z_axis);
+     p.data = inst[k + 4u];
+     return p;
+@@ -344,7 +346,7 @@ fn surface_distance(ti: u32, d: vec3f, random: bool) -> f32 {
+     let t0 = max(max(max(tmn.x, tmn.y), tmn.z), 0.0);
+     let t1 = min(min(tmx.x, tmx.y), tmx.z);
+     if (t0 >= t1) { return -1.0; }
+-    let texel = 2.0 * info.frame.x * p.scale / info.res.x;
++    let texel = 2.0 * info.frame.x * max(p.scale.x, p.scale.y) / info.res.x;
+     let lod = clamp(log2(max(t0 * frame.cam_up.w / texel, 1e-6)) - 0.75, 0.0, info.atlas.w - 1.0);
+     let fr = frames_around(-normalize(dp), info.atlas.z);
+     var pick = 0;
+@@ -370,6 +372,7 @@ fn tree_vis(ti: u32, o: vec3f, t_lo: f32, t_hi: f32) -> f32 {
+     let scale = pl.scale;
+     let rot = pl.rot;
+     let info = variants[pl.data & 0xFFu];
++    if (gap_hides(frame, pos, (info.bmax.x - info.bmin.x) * scale.x * 0.5)) { return 1.0; }
+     let L = frame.sun_dir.xyz;
+     // plant space, not normalised: t is the world's
+     let op = ((o - pos) * rot) / scale;
+@@ -396,7 +399,7 @@ fn tree_vis(ti: u32, o: vec3f, t_lo: f32, t_hi: f32) -> f32 {
+ 
+     // the atlas level: one finer than the pixel's footprint where the ray enters the box
+     let dist = distance(o + L * t0, frame.cam_pos.xyz);
+-    let texel = 2.0 * info.frame.x * scale / info.res.x;
++    let texel = 2.0 * info.frame.x * max(scale.x, scale.y) / info.res.x;
+     let lod = clamp(log2(max(dist * frame.cam_up.w / texel, 1e-6)) - 1.0, 0.0, info.atlas.w - 1.0);
+ 
+     // the three frames around the direction to the sun (pickFrame)
+@@ -833,7 +836,7 @@ fn fs(@builtin(position) fc: vec4f) -> Lit {
+         // ---- a plant's texel
+         let ti = id - 1u;
+         self_tree = id;
+-        let data = inst[ti * 6u + 4u];
++        let data = inst[ti * 8u + 4u];
+         let info = variants[data & 0xFFu];
+         var tx: Texel;
+         tx.albedo_ao = textureLoad(g_albedo, px, 0);
+diff --git a/harness/src/techniques/t5_canopy.rs b/harness/src/techniques/t5_canopy.rs
+index 5ccf0d2bde267f52d01f5e835103ba02e33ae478..8eb48ffe7fd7f71d94d9615b67f239229b3abe4f 100644
+--- a/harness/src/techniques/t5_canopy.rs
++++ b/harness/src/techniques/t5_canopy.rs
+@@ -117,8 +117,36 @@ impl Config {
+ 
+ // ------------------------------------------------------------------------------ the tables
+ 
++// The benchmark fits these tables to its demo plants. The PGMaps build uses
++// the dimensions of its own generated plants and excludes both baked tables.
++#[cfg(not(feature = "pgmaps"))]
+ pub(crate) const TABLES: &[u8] = include_bytes!("t5_canopy_tables.bin");
++#[cfg(not(feature = "pgmaps"))]
+ pub(crate) const GOLIT: &[u8] = include_bytes!("t5_canopy_golit.bin");
++#[cfg(feature = "pgmaps")]
++pub(crate) const TABLES: &[u8] = &[];
++#[cfg(feature = "pgmaps")]
++pub(crate) const GOLIT: &[u8] = &[];
++
++pub(crate) fn generated_crowns(variants: &[crate::pack::Variant]) -> CrownTables {
++    let crowns = variants.iter().map(|plant| {
++        let r = (0.5 * (plant.bmax.x - plant.bmin.x).max(plant.bmax.z - plant.bmin.z)).max(0.01);
++        let b = (plant.height * 0.34).max(0.01);
++        Crown {
++            a_top: std::f32::consts::PI * r * r * 0.6,
++            a_side: std::f32::consts::PI * r * b * 0.6,
++            h: plant.height - b,
++            b, r,
++            sigma: 1.2 / b,
++        }
++    }).collect();
++    CrownTables {
++        crowns, nv: 2, ns: 2, na: 2,
++        sun_zen: vec![0.0, std::f32::consts::FRAC_PI_2],
++        view: vec![vec![0.0; 8]; variants.len()],
++        direct: vec![vec![0.0; 32]; variants.len()],
++    }
++}
+ 
+ pub(crate) fn f32s(b: &[u8], o: usize, n: usize) -> Vec<f32> {
+     b[o..o + n * 4].chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect()
+@@ -324,13 +352,13 @@ pub(crate) fn build_height(world: &World, crowns: &[Crown], n: usize, origin: f3
+         }
+     }
+     let mut top = f32::MIN;
+-    for p in &world.scene.upright()[..world.scene.trees] {
++    for (i, p) in world.scene.upright()[..world.scene.trees].iter().enumerate() {
+         let v = variant_of(p.data);
+         if !take(v) {
+             continue;
+         }
+         let c = crowns[v];
+-        let (r, b, hc) = (c.r * p.scale, c.b * p.scale, p.pos[1] + c.h * p.scale);
++        let (r, b, hc) = (c.r * world.scene.width_scale(i, p.scale), c.b * p.scale, p.pos[1] + c.h * p.scale);
+         let sigma = c.sigma / p.scale * dense;
+         let (gx, gz) = ((p.pos[0] - origin) / cell, (p.pos[2] - origin) / cell);
+         if r < 0.75 * cell {
+diff --git a/harness/src/techniques/tf_far.rs b/harness/src/techniques/tf_far.rs
+index 612b9a6aa1ab1af4e25cc2320a030e1b041828db..f9f702820702751aceace22091803bb21e4b2893 100644
+--- a/harness/src/techniques/tf_far.rs
++++ b/harness/src/techniques/tf_far.rs
+@@ -485,6 +485,7 @@ pub struct Far {
+     pub(crate) bind_draw: [wgpu::BindGroup; 3],
+     bind_cull: wgpu::BindGroup,
+     raster: wgpu::ComputePipeline,
++    depth_from_texture: wgpu::ComputePipeline,
+     cull: Option<wgpu::ComputePipeline>,
+     resolve: wgpu::RenderPipeline,
+     hw_point: Option<wgpu::RenderPipeline>,
+@@ -708,7 +709,9 @@ impl Far {
+     /// The far field with its settings given as the `far=` parameter's text.
+     pub(crate) fn with_text(ctx: &Ctx, world: &World, text: &str) -> Self {
+         let query = page_query();
+-        let cfg = Config::parse(text);
++        let mut cfg = Config::parse(text);
++        // Keep both dimensions and the exact centre used by the march at the handoff.
++        if world.scene.has_widths() { cfg.rec = 32; }
+         let d = &ctx.device;
+         let t_start = now();
+         assert!(world.variants.len() <= MAX_VARIANTS);
+@@ -800,7 +803,7 @@ impl Far {
+         let order_ms = now() - t_order;
+ 
+         // ---- the tiles' numbers, and the records
+-        let far_dist = |t: &Upright| 2.0 * world.variants[(t.data & 0xFF) as usize].frame_half[0] * t.scale / (cfg.hand * (1.0 + cfg.xf) * pixel_angle);
++        let far_dist = |t: &Upright, extent: f32| 2.0 * world.variants[(t.data & 0xFF) as usize].frame_half[0] * extent / (cfg.hand * (1.0 + cfg.xf) * pixel_angle);
+         for ti in tiles.iter_mut() {
+             let (mut y0, mut y1, mut top, mut far_min, mut wmax) = (f32::MAX, f32::MIN, f32::MIN, f32::MAX, 0f32);
+             for i in &order[ti.base as usize..(ti.base + ti.count) as usize] {
+@@ -809,8 +812,9 @@ impl Far {
+                 y0 = y0.min(t.pos[1]);
+                 y1 = y1.max(t.pos[1]);
+                 top = top.max(t.pos[1] + v.bmax.y * t.scale);
+-                far_min = far_min.min(far_dist(t));
+-                wmax = wmax.max(2.0 * v.frame_half[0].max(v.frame_half[1]) * t.scale);
++                let extent = t.scale.max(world.scene.width_scale(*i as usize, t.scale));
++                far_min = far_min.min(far_dist(t, extent));
++                wmax = wmax.max(2.0 * v.frame_half[0].max(v.frame_half[1]) * extent);
+             }
+             if ti.count > 0 {
+                 ti.y0 = y0;
+@@ -850,8 +854,13 @@ impl Far {
+             let corner = [(k % side) as f32 * tile - half, (k / side) as f32 * tile - half];
+             for r in 0..ti.count as usize {
+                 let o = (ti.base as usize + r) * words;
+-                let t = &trees[order[ti.base as usize + r] as usize];
++                let index = order[ti.base as usize + r] as usize;
++                let t = &trees[index];
+                 match cfg.rec {
++                    32 => {
++                        rec[o..o + 6].copy_from_slice(bytemuck::cast_slice(std::slice::from_ref(t)));
++                        rec[o + 6] = world.scene.width_scale(index, t.scale).to_bits();
++                    }
+                     24 => rec[o..o + 6].copy_from_slice(bytemuck::cast_slice(std::slice::from_ref(t))),
+                     16 => {
+                         rec[o] = t.pos[0].to_bits();
+@@ -1028,6 +1037,10 @@ impl Far {
+         let raster_module = ctx.shader("far raster", &format!("{head}{core}\n{}", include_str!("tf_far_compute.wgsl")));
+         let pl_raster = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("far raster"), bind_group_layouts: &[Some(&layout0), Some(&layout_raster)], immediate_size: 0 });
+         let raster = d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some("far raster"), layout: Some(&pl_raster), module: &raster_module, entry_point: Some("cs_raster"), compilation_options: Default::default(), cache: None });
++        let depth_from_texture = d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
++            label: Some("far depth from texture"), layout: Some(&pl_raster), module: &raster_module,
++            entry_point: Some("cs_depth_from_texture"), compilation_options: Default::default(), cache: None,
++        });
+         let cull = matches!(cfg.cull, Cull::Gpu | Cull::Hiz).then(|| {
+             let module = ctx.shader("far cull", &format!("{head}{core}\n{}", include_str!("tf_far_cull.wgsl")));
+             let pl = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("far cull"), bind_group_layouts: &[Some(&layout0), Some(&layout_cull)], immediate_size: 0 });
+@@ -1156,6 +1169,7 @@ impl Far {
+             bind_draw,
+             bind_cull,
+             raster,
++            depth_from_texture,
+             cull,
+             resolve,
+             hw_point,
+@@ -1532,6 +1546,18 @@ impl Technique for Far {
+             pass.draw(0..3, 0..1);
+         };
+         let copy_depth = |enc: &mut wgpu::CommandEncoder| {
++            // Texture copies require rows padded to 256 bytes. Keep the fast copy on
++            // aligned widths and initialise the same compact buffer by compute otherwise.
++            if width * 4 % wgpu::COPY_BYTES_PER_ROW_ALIGNMENT != 0 {
++                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
++                    label: Some("far depth from texture"), timestamp_writes: ctx.timer.compute("far depth copy"),
++                });
++                pass.set_pipeline(&self.depth_from_texture);
++                pass.set_bind_group(0, &self.bind0, &[]);
++                pass.set_bind_group(1, &self.bind_raster[0], &[]);
++                pass.dispatch_workgroups(width.div_ceil(16), height.div_ceil(8), 1);
++                return;
++            }
+             enc.copy_texture_to_buffer(
+                 wgpu::TexelCopyTextureInfo { texture: &ctx.targets.depth, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::DepthOnly },
+                 wgpu::TexelCopyBufferInfo { buffer: &self.depthbuf, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(width * 4), rows_per_image: Some(height) } },
+diff --git a/harness/src/techniques/tf_far_compute.wgsl b/harness/src/techniques/tf_far_compute.wgsl
+index 78c82b7da5028d954bd30e296bf87995bb6525dc..21f91fe9cfba1eca86059f2bee110801f72a6b18 100644
+--- a/harness/src/techniques/tf_far_compute.wgsl
++++ b/harness/src/techniques/tf_far_compute.wgsl
+@@ -64,3 +64,11 @@ fn cs_raster(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index)
+         }
+     }
+ }
++
++@compute @workgroup_size(16, 8)
++fn cs_depth_from_texture(@builtin(global_invocation_id) id: vec3u) {
++    let size = vec2u(frame.size.xy);
++    if (id.x >= size.x || id.y >= size.y) { return; }
++    let depth = textureLoad(scene_depth, vec2i(id.xy), 0);
++    atomicStore(&depthbuf[id.y * size.x + id.x], bitcast<u32>(depth));
++}
+diff --git a/harness/src/techniques/tf_far_core.wgsl b/harness/src/techniques/tf_far_core.wgsl
+index b54db9f62c69417b6c60f44d3a652a48ccc7a0d5..3f3448f8c5a8257183c86714d63f9319ff4d25e9 100644
+--- a/harness/src/techniques/tf_far_core.wgsl
++++ b/harness/src/techniques/tf_far_core.wgsl
+@@ -69,6 +69,7 @@ struct Tree {
+     yaw: f32,
+     vid: u32,
+     seed: u32,
++    width: f32,
+ }
+ 
+ // The look word of the 16 and 8 byte records: variant 6 bits, tint seed 13, scale 6, yaw 7.
+@@ -83,8 +84,8 @@ fn unpack_look(w: u32, t: ptr<function, Tree>) {
+ // their tile (8 and 4 bytes).
+ fn load_record(tile: u32, i: u32) -> Tree {
+     var t: Tree;
+-    if (REC == 24u) {
+-        let o = i * 6u;
++    if (REC >= 24u) {
++        let o = i * (REC / 4u);
+         t.pos = vec3f(bitcast<f32>(records[o]), bitcast<f32>(records[o + 1u]), bitcast<f32>(records[o + 2u]));
+         t.scale = bitcast<f32>(records[o + 3u]);
+         t.yaw = bitcast<f32>(records[o + 4u]);
+@@ -122,13 +123,15 @@ fn load_record(tile: u32, i: u32) -> Tree {
+         t.yaw = (f32((w >> 24u) & 15u) + 0.5) * (2.0 * PI / 16.0);
+         t.seed = max((((w >> 28u) & 3u) * 21u) | (((w >> 30u) * 42u) << 6u), 1u);
+     }
++    t.width = t.scale;
++    if (REC == 32u) { t.width = bitcast<f32>(records[i * 8u + 6u]); }
+     return t;
+ }
+ 
+ // The scale a record of this format holds for a plant of scale `s` (the nearer band's renderer
+ // asks, so that both sides judge a tree's size from the same number).
+ fn far_scale(s: f32) -> f32 {
+-    if (REC == 24u) { return s; }
++    if (REC >= 24u) { return s; }
+     let top = select(63.0, 7.0, REC == 4u);
+     return far.quant.x + clamp(floor((s - far.quant.x) / far.quant.y + 0.5), 0.0, top) * far.quant.y;
+ }
+@@ -264,11 +267,14 @@ fn tree_view(t: Tree, rank: u32, count: u32, thin: bool) -> TreeView {
+     let info = variants[t.vid];
+     let cs = vec2f(cos(t.yaw), sin(t.yaw));
+     v.cs = cs;
+-    let rel = t.pos + to_world(cs, info.center_radius.xyz * t.scale) - frame.cam_pos.xyz;
++    let scale = vec3f(t.width, t.scale, t.width);
++    if (gap_hides(frame, t.pos, info.frame.x * t.width)) { return v; }
++    let extent = max(t.width, t.scale);
++    let rel = t.pos + to_world(cs, info.center_radius.xyz * scale) - frame.cam_pos.xyz;
+     let dist = length(rel);
+     v.rel = rel;
+     v.dist = dist;
+-    v.wpx = 2.0 * info.frame.x * t.scale / (dist * frame.cam_up.w);
++    v.wpx = 2.0 * info.frame.x * extent / (dist * frame.cam_up.w);
+     v.is_far = in_far_field(v.wpx, t.seed);
+     let cc = frame.view_proj * vec4f(rel, 1.0);
+     if (cc.w <= 1.0) { return v; }
+@@ -278,18 +284,18 @@ fn tree_view(t: Tree, rank: u32, count: u32, thin: bool) -> TreeView {
+     v.prob = keep.prob;
+     v.u = keep.u;
+ 
+-    let vp = to_plant(cs, -rel / dist);
++    let vp = normalize(to_plant(cs, -rel) / scale);
+     let b = frame_basis(vp);
+     v.rv = b.r;
+     v.uv = b.u;
+-    let half = info.frame.xy * t.scale * sqrt(keep.area);
+-    let rw = to_world(cs, b.r) * half.x;
+-    let uw = to_world(cs, b.u) * half.y;
++    let half = info.frame.xy * sqrt(keep.area);
++    let rw = to_world(cs, b.r * scale) * half.x;
++    let uw = to_world(cs, b.u * scale) * half.y;
+     v.rw = rw;
+     v.uw = uw;
+     let ca = frame.view_proj * vec4f(rel + rw, 1.0);
+     let cb = frame.view_proj * vec4f(rel + uw, 1.0);
+-    let ch = frame.view_proj * vec4f(-rel / dist * (info.center_radius.w * t.scale), 0.0);
++    let ch = frame.view_proj * vec4f(-rel / dist * (info.center_radius.w * extent), 0.0);
+     v.c_px = clip_to_px(cc);
+     let ex = clip_to_px(ca) - v.c_px;
+     let ey = clip_to_px(cb) - v.c_px;
+@@ -322,7 +328,7 @@ fn tree_view(t: Tree, rank: u32, count: u32, thin: bool) -> TreeView {
+     v.base = base;
+ 
+     // the desktop's level: 0.75 finer than the pixel's footprint, no finer than the atlas has
+-    let texel = 2.0 * info.frame.x * t.scale / info.res.x;
++    let texel = 2.0 * info.frame.x * extent / info.res.x;
+     v.lod = clamp(log2(max(dist * frame.cam_up.w / texel, 1e-6)) - 0.75, 0.0, info.atlas.w - 1.0);
+     v.ok = true;
+     return v;
+@@ -462,7 +468,7 @@ fn colour_texel(t: Tree, v: TreeView, hit: Hit) -> vec3f {
+     var tx: Texel;
+     tx.albedo_ao = textureSampleLevel(atlas_albedo, atlas_sampler, at, layer, v.lod);
+     let n = oct_decode(textureSampleLevel(atlas_normal, atlas_sampler, at, layer, v.lod).rg * 2.0 - 1.0);
+-    tx.normal = normalize(to_world(v.cs, n));
++    tx.normal = normalize(to_world(v.cs, n / vec3f(t.width, t.scale, t.width)));
+     tx.vis = textureSampleLevel(atlas_vis, atlas_sampler, at, layer, clamp(v.lod - 1.0, 0.0, max(info.atlas.w - 2.0, 0.0)));
+     var look: PlantLook;
+     look.seed = t.seed;
+@@ -479,7 +485,7 @@ fn colour_mean(t: Tree, v: TreeView, hit: Hit) -> vec3f {
+     let o = (v.vid * 144u + u32(hit.cell.y) * u32(info.atlas.z) + u32(hit.cell.x)) * 4u;
+     var tx: Texel;
+     tx.albedo_ao = tables[o];
+-    tx.normal = normalize(to_world(v.cs, tables[o + 1u].xyz));
++    tx.normal = normalize(to_world(v.cs, tables[o + 1u].xyz / vec3f(t.width, t.scale, t.width)));
+     tx.vis = tables[o + 2u];
+     var look: PlantLook;
+     look.seed = t.seed;
+diff --git a/harness/src/techniques/ts_shadows.rs b/harness/src/techniques/ts_shadows.rs
+index 0f2a21d53ee6263e4c682fdfdc48887397f91751..418a9ff31e230548c0227623be9cf1eef89b2b4d 100644
+--- a/harness/src/techniques/ts_shadows.rs
++++ b/harness/src/techniques/ts_shadows.rs
+@@ -32,8 +32,8 @@ pub const ENTRY: Entry = Entry {
+     create: |ctx, world| Box::new(Shadows::new(ctx, world)),
+ };
+ 
+-/// One plant on the GPU, 24 bytes: the baseline's record, read by the draw as a vertex buffer and
+-/// by the trace as six words of a storage buffer.
++/// One plant as eight words, shared by the march and the trace. The appended dimensions are
++/// zero for benchmark packs, which use the original packed uniform scale.
+ #[repr(C)]
+ #[derive(Clone, Copy, Pod, Zeroable)]
+ pub struct Instance {
+@@ -43,6 +43,7 @@ pub struct Instance {
+     pub data: u32,
+     /// the up axis of a plant lying on a slope: x and z, snorm16 (0, 0 = upright)
+     pub tilt: [i16; 2],
++    pub size: [f32; 2],
+ }
+ 
+ #[repr(C)]
+@@ -222,9 +223,9 @@ impl Shadows {
+         // ---- every plant of the scene, in the pack's order (the baseline's buffer)
+         let (upright, tilted) = (world.scene.upright(), world.scene.tilted());
+         let mut inst: Vec<Instance> = Vec::with_capacity(upright.len() + tilted.len());
+-        inst.extend(upright.iter().map(|p| Instance { pos: p.pos, yaw_scale: pack_yaw_scale(p.yaw, p.scale), data: p.data, tilt: [0, 0] }));
++        inst.extend(upright.iter().map(|p| Instance { pos: p.pos, yaw_scale: pack_yaw_scale(p.yaw, p.scale), data: p.data, tilt: [0, 0], size: [0.0; 2] }));
+         let q = |v: f32| (v.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+-        inst.extend(tilted.iter().map(|p| Instance { pos: p.pos, yaw_scale: pack_yaw_scale(p.yaw, p.scale), data: p.data, tilt: [q(p.up_x), q(p.up_z)] }));
++        inst.extend(tilted.iter().map(|p| Instance { pos: p.pos, yaw_scale: pack_yaw_scale(p.yaw, p.scale), data: p.data, tilt: [q(p.up_x), q(p.up_z)], size: [0.0; 2] }));
+         debug_assert!(inst.iter().all(|i| variant_of(i.data) < world.variants.len()));
+         let count = inst.len() as u32;
+         let instances = ctx.buffer_with("shadows instances", wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::STORAGE, bytemuck::cast_slice(&inst));
+diff --git a/harness/src/techniques/tz_forest.rs b/harness/src/techniques/tz_forest.rs
+index 53870b53d3f6dc9475a5632ad522e5f6cb9979d8..f0b9253eac3c6cac4c497d3c290f6cecb670dc76 100644
+--- a/harness/src/techniques/tz_forest.rs
++++ b/harness/src/techniques/tz_forest.rs
+@@ -22,7 +22,7 @@ mod near_data;
+ #[path = "forest/near.rs"]
+ mod near;
+ 
+-use super::t5_canopy::{axis, build_height, f32s, parse_tables, texture, u32_at, upload_rgba16, CanopyU, GOLIT};
++use super::t5_canopy::{axis, build_height, f32s, generated_crowns, parse_tables, texture, u32_at, upload_rgba16, CanopyU, GOLIT};
+ use super::t5_near::temporal::Temporal;
+ use super::tf_far::Far;
+ use super::ts_shadows::build::{plant_boxes, Grid};
+@@ -151,9 +151,7 @@ fn pack_yaw_scale(yaw: f32, scale: f32) -> u32 {
+     y | s << 16
+ }
+ 
+-fn now() -> f64 {
+-    web_sys::window().and_then(|w| w.performance()).map_or(0.0, |p| p.now())
+-}
++use crate::now;
+ 
+ // ------------------------------------------------------------------------------- the march's plants
+ 
+@@ -228,14 +226,17 @@ impl Quadtree {
+             let v = &world.variants[vi];
+             let node = &mut leaves[cell_of(&pos) as usize];
+             let at = (node.first + node.count) as usize;
+-            inst[at] = Instance { pos, yaw_scale: pack_yaw_scale(yaw, scale), data, tilt };
++            let width = world.scene.width_scale(number as usize, scale);
++            let size = if world.scene.has_widths() { [width, scale] } else { [0.0; 2] };
++            inst[at] = Instance { pos, yaw_scale: pack_yaw_scale(yaw, scale), data, tilt, size };
+             plant[at] = number;
+             node.count += 1;
+             let p = Vec3::from(pos);
+-            let r = (v.radius + v.center.length()) * scale;
++            let extent = scale.max(width);
++            let r = (v.radius + v.center.length()) * extent;
+             node.lo = node.lo.min(p - r);
+             node.hi = node.hi.max(p + r);
+-            node.reach = node.reach.max(reach_of(vi, scale) + r);
++            node.reach = node.reach.max(reach_of(vi, extent) + r);
+         };
+         for (k, p) in upright.iter().enumerate() {
+             put(p.pos, p.scale, p.yaw, p.data, [0, 0], k as u32);
+@@ -309,7 +310,8 @@ struct Canopy {
+ /// tables cut at this run's sun, and its uniform block with its default switches.
+ fn canopy_data(ctx: &Ctx, world: &World, cfg: &Config) -> Canopy {
+     let nvar = world.variants.len();
+-    let tabs = parse_tables();
++    let pgmaps = world.scene.has_widths();
++    let tabs = if pgmaps { generated_crowns(world.variants) } else { parse_tables() };
+     assert!(tabs.crowns.len() == nvar, "t5_canopy_tables.bin was made for another pack");
+     let radius = world.scene.forest_radius;
+     let is_tree = |v: usize| world.variants[v].kind == KIND_TREE;
+@@ -320,7 +322,7 @@ fn canopy_data(ctx: &Ctx, world: &World, cfg: &Config) -> Canopy {
+     // traced, the default, they are never read, and a small one stands in for them; the stand's
+     // density maps, which the ground's sky light reads, keep their full size below)
+     let traced_all = cfg.shadow == 2 && cfg.dist >= 2.0 * radius + 1000.0;
+-    let full = if radius > 5000.0 { 8192 } else { 4096 };
++    let full = if pgmaps { 1024 } else if radius > 5000.0 { 8192 } else { 4096 };
+     let n = if traced_all { 256 } else { full };
+     let half = radius + 60.0;
+     let origin = -half;
+@@ -379,14 +381,14 @@ fn canopy_data(ctx: &Ctx, world: &World, cfg: &Config) -> Canopy {
+     let mut dens0 = vec![[0.0f32; 4]; dn * dn];
+     let mut dens1 = vec![[0.0f32; 4]; dn * dn];
+     let (mut sum_top, mut sum_side) = (0.0f64, 0.0f64);
+-    for p in &world.scene.upright()[..world.scene.trees] {
++    for (i, p) in world.scene.upright()[..world.scene.trees].iter().enumerate() {
+         let v = variant_of(p.data);
+         if !persistent(v) {
+             continue;
+         }
+         let c = tabs.crowns[v];
+-        let s2 = p.scale * p.scale;
+-        let (a_top, a_side) = (c.a_top * s2, c.a_side * s2);
++        let width = world.scene.width_scale(i, p.scale);
++        let (a_top, a_side) = (c.a_top * width * width, c.a_side * width * p.scale);
+         sum_top += a_top as f64;
+         sum_side += a_side as f64;
+         let ground = world.terrain.height_at(p.pos[0], p.pos[2]);
+@@ -436,12 +438,17 @@ fn canopy_data(ctx: &Ctx, world: &World, cfg: &Config) -> Canopy {
+         table.push(world.variants.get(v).map_or([0.0; 4], |x| [x.class(), x.impostor_trans[0], x.impostor_trans[1], x.impostor_trans[2]]));
+     }
+     let lit_offset = table.len();
+-    let (nc, ns2, nv2, np) = (u32_at(GOLIT, 8), u32_at(GOLIT, 12), u32_at(GOLIT, 16), u32_at(GOLIT, 20));
+-    let cover_axis = f32s(GOLIT, 24, nc);
+-    let sun_axis = f32s(GOLIT, 24 + nc * 4, ns2);
+-    let view_axis = f32s(GOLIT, 24 + (nc + ns2) * 4, nv2);
+-    let az_axis = f32s(GOLIT, 24 + (nc + ns2 + nv2) * 4, np);
+-    let lit = f32s(GOLIT, 24 + (nc + ns2 + nv2 + np) * 4, nc * ns2 * nv2 * np);
++    let (cover_axis, sun_axis, view_axis, az_axis, lit) = if pgmaps {
++        let horizon = std::f32::consts::FRAC_PI_2;
++        (vec![0.0, 1.0], vec![0.0, horizon], vec![0.0, horizon],
++         vec![0.0, std::f32::consts::PI], vec![1.0; 16])
++    } else {
++        let (nc, ns2, nv2, np) = (u32_at(GOLIT, 8), u32_at(GOLIT, 12), u32_at(GOLIT, 16), u32_at(GOLIT, 20));
++        (f32s(GOLIT, 24, nc), f32s(GOLIT, 24 + nc * 4, ns2),
++         f32s(GOLIT, 24 + (nc + ns2) * 4, nv2), f32s(GOLIT, 24 + (nc + ns2 + nv2) * 4, np),
++         f32s(GOLIT, 24 + (nc + ns2 + nv2 + np) * 4, nc * ns2 * nv2 * np))
++    };
++    let (nc, ns2, nv2, np) = (cover_axis.len(), sun_axis.len(), view_axis.len(), az_axis.len());
+     let sun_zen_p = (mean_ratio * sun_zen.tan().min(50.0)).atan();
+     let (li, lf) = axis(&sun_axis, sun_zen_p);
+     for k in 0..8 {
+@@ -521,7 +528,12 @@ pub struct Forest {
+ impl Forest {
+     fn new(ctx: &Ctx, world: &World) -> Self {
+         let d = &ctx.device;
+-        let cfg = Config::from_page();
++        let mut cfg = Config::from_page();
++        if world.scene.has_widths() {
++            // Trace actual stems. Inventory closure supplies the ground's diffuse canopy shade.
++            cfg.gnd = 0;
++            cfg.ns = cfg.ns.min(4);
++        }
+         web_sys::console::log_1(&format!("forest: {cfg:?}").into());
+         assert!(world.variants.len() <= MAX_VARIANTS, "the forest's variant table holds {MAX_VARIANTS}");
+         let mut facts: Vec<(String, f64)> = Vec::new();
+@@ -708,7 +720,7 @@ impl Forest {
+                     entry_point: Some(vs),
+                     compilation_options: Default::default(),
+                     buffers: &[
+-                        Some(wgpu::VertexBufferLayout { array_stride: 24, step_mode: wgpu::VertexStepMode::Instance, attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Uint32, 2 => Uint32, 3 => Snorm16x2] }),
++                        Some(wgpu::VertexBufferLayout { array_stride: 32, step_mode: wgpu::VertexStepMode::Instance, attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Uint32, 2 => Uint32, 3 => Snorm16x2, 5 => Float32x2] }),
+                         Some(wgpu::VertexBufferLayout { array_stride: 4, step_mode: wgpu::VertexStepMode::Instance, attributes: &wgpu::vertex_attr_array![4 => Uint32] }),
+                     ],
+                 },
+@@ -751,12 +763,16 @@ impl Forest {
+             for i in 0..n {
+                 let k = j * n + i;
+                 let (il, ir, jd, ju) = (i.saturating_sub(1), (i + 1).min(n - 1), j.saturating_sub(1), (j + 1).min(n - 1));
+-                let dx = (terrain.heights[j * n + ir] - terrain.heights[j * n + il]) / (terrain.xs[ir] - terrain.xs[il]).max(1e-3);
+-                let dz = (terrain.heights[ju * n + i] - terrain.heights[jd * n + i]) / (terrain.xs[ju] - terrain.xs[jd]).max(1e-3);
++                let elevation = |index| {
++                    let height: f32 = terrain.heights[index];
++                    if height.is_finite() { height } else if terrain.heights[k].is_finite() { terrain.heights[k] } else { 0.0 }
++                };
++                let dx = (elevation(j * n + ir) - elevation(j * n + il)) / (terrain.xs[ir] - terrain.xs[il]).max(1e-3);
++                let dz = (elevation(ju * n + i) - elevation(jd * n + i)) / (terrain.xs[ju] - terrain.xs[jd]).max(1e-3);
+                 let nv = Vec3::new(-dx, 1.0, -dz).normalize();
+                 let q8 = |v: f32| (v.clamp(-1.0, 1.0) * 127.0).round() as i8 as u8;
+                 nrm[k * 4..k * 4 + 4].copy_from_slice(&[q8(nv.x), q8(nv.y), q8(nv.z), q8(terrain.bank[k] as f32 / 255.0)]);
+-                hd[k * 2] = terrain.heights[k];
++                hd[k * 2] = elevation(k);
+                 hd[k * 2 + 1] = terrain.depth[k];
+             }
+         }
+@@ -870,7 +886,7 @@ impl Forest {
+             hand: [hand, xf, quant[0], quant[1]],
+             // (t5_near.rs Settings: blue-noise leaves, the desktop's per-frame dissolve, the occlusion borrowed from the bake)
+             lod: [cfg.lod, cfg.band, 0.0, 0.5],
+-            mode: [3, 1, 1 | 4, 0],
++            mode: [3, 1, 1 | 4, u32::from(world.scene.has_widths())],
+             shadow: [cfg.dist, cfg.fade, cfg.gnd as f32, cfg.shadow as f32],
+             thin: [if cfg.thin { 1.0 } else { 0.0 }, cfg.d0, cfg.d1, 0.0],
+         };

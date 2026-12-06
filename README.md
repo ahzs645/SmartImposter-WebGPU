@@ -1,202 +1,104 @@
-# SmartImposter WebGPU: millions of trees in a browser
+# SmartImposter for PGMaps
 
-[PGMaps worker and interactive example](pgmaps/README.md)
+This branch owns the PGMaps integration as a small source-composition project. It checks out an exact upstream SmartImposter revision, applies an ordered patch series, adds the owned worker adapter, and builds a verified same-origin WASM worker bundle. PGMaps pins this branch's commit as its existing `vendor/smartimposter-webgpu` submodule.
 
-![A river valley in the 4 million tree forest, drawn in the browser](showcase/views/river-valley.jpg)
+The maintained branch is **`pgmaps-integration`** in `ahzs645/SmartImposter-WebGPU`. Its source tree is independent of the upstream application's tree. Make integration changes and pull requests against this branch; upstream `main` is an input selected in `upstream.lock.json`, never a branch to merge or rebase into this one. The initial snapshot retains the previous fork commit as its historical parent. The same tree can be moved to a dedicated repository later without changing the worker API.
 
-[SmartImposter](https://github.com/SamG-Coder/SmartImposter) is a Rust and Vulkan renderer that
-draws forests of 3 to 16 million plants with **hardware ray tracing**. This repository is the same
-forest in a **browser**: Rust compiled to WebAssembly, drawn with WebGPU, which has no ray tracing
-at all. Parallel work sessions each took one part of the problem (the near trees, the middle
-distance, the far field, the sun's shadows, the unresolved canopy, the download), about 200
-measured experiments between them, and the winners were joined into one renderer, `forest`.
-Every picture is compared with the desktop engine's own ray-traced picture of the same camera.
+## Ownership
 
-## The numbers
+| Location | Responsibility |
+| --- | --- |
+| `upstream.lock.json` | Exact upstream and desktop revisions, ordered patches, file hashes, expected composed tree |
+| `overlay/pgmaps/` | Owned worker protocol, scene conversion, CPU baker, preview and adapter tests |
+| `patches/` | Existing Rust/WGSL hooks required by PGMaps, with reasons and removal criteria |
+| `scripts/compose.py` | Isolated source assembly and intentional lock refresh |
+| `scripts/build-worker.mjs` | Toolchain selection, source build, provenance and bundle publication |
+| `scripts/worker-artifact.mjs` | Independent artifact validation and replacement with rollback |
+| `toolchain.json` | Tested Node, Rust, wasm-bindgen and WASM target versions |
 
-1920 x 1080, RTX 5080, Edge 158; the benchmark's six fixed views and its 600-frame camera path.
-"fps" waits for the GPU after every frame (a conservative figure); "difference" is the mean
-absolute difference from the desktop engine's 64-frame ray-traced picture, in 8-bit levels.
+This follows the source-composition pattern used by [VSCodium](https://github.com/VSCodium/vscodium) and the explicit, justified patch series described in [Electron's patch maintenance guide](https://www.electronjs.org/docs/latest/development/patches). It gives owned integration files ordinary history while making upstream upgrades explicit. Patches still need review when upstream changes; successful application alone does not prove rendering correctness.
 
-| trees | GPU ms, worst view / path 95th pct. | fps, worst view / path | difference from the desktop |
-|---|---|---|---|
-| 994,854 | 10.06 / 13.67 | 82 / 110 | 12.46 |
-| **4,007,012** | **9.86 / 15.60** | **84 / 89** | **11.41** |
-| 15,929,825 | 12.52 / 15.14 | 61 / 68 | 11.71 |
+## Build from PGMaps
 
-- **60 fps at 4 million trees, with room; at 16 million, only just** (4 ms of headroom on this GPU).
-- **11.4 to 11.7 levels from the ray-traced desktop picture**, where every single technique was
-  17.6 or further and the plain instanced baseline 31 to 36. Over the trees themselves the tone is
-  within a level, and 2.2 to 2.5 levels at 8 x 8 pixel blocks; most of what is left is the ground
-  (see [what does not match](#what-does-not-match-the-desktop)).
-- Built again from this repository and run from the site's compressed files, under the GPU lock:
-  4 million, worst view 84 fps (9.66 ms), path 91 fps; 16 million, worst view 68 fps (12.31 ms),
-  path 78 fps. The pictures are **identical, pixel for pixel**, to the measured runs on the
-  uncompressed pack ([showcase/RUNS.md](showcase/RUNS.md)).
+From a PGMaps checkout containing the integration submodule pin:
 
-The table is from [RESULTS-combined.md](RESULTS-combined.md), which has every configuration tried
-and where each millisecond goes.
-
-## Against the desktop's ray tracer
-
-The desktop engine's picture, the browser's, and their difference x4, at 4 million trees (click
-for full size):
-
-| | |
-|---|---|
-| [![floor](showcase/stations/floor.jpg)](showcase/stations/floor.jpg) `floor`, eye level: 21.6 | [![canopy](showcase/stations/canopy.jpg)](showcase/stations/canopy.jpg) `canopy`: 7.7 |
-| [![ridge](showcase/stations/ridge.jpg)](showcase/stations/ridge.jpg) `ridge`: 10.1 | [![aerial](showcase/stations/aerial.jpg)](showcase/stations/aerial.jpg) `aerial`, 700 m up: 9.9 |
-| [![high](showcase/stations/high.jpg)](showcase/stations/high.jpg) `high`, 3 km up, the whole forest in view: 9.8 | [![far](showcase/stations/far.jpg)](showcase/stations/far.jpg) `far`, a grazing view: 9.4 |
-
-[![The benchmark's camera path at 4 million trees](showcase/path-4m.jpg)](showcase/path-4m.mp4)
-
-The benchmark's 600-frame camera path, from the forest floor to 1600 m and back
-([video, 10 s](showcase/path-4m.mp4)). More stills: [the 16 million tree forest from 1.8 km](showcase/views/overview-16m.jpg),
-[a river from the air](showcase/views/aerial-river.jpg), [the 4 million tree forest from 1.8 km](showcase/views/overview-4m.jpg).
-
-## How it works, by distance
-
-One frame, one G-buffer, one depth buffer: every band writes the same targets, and one lighting
-pass shades them all.
-
-| band | what draws it | from |
-|---|---|---|
-| within 50 m | **real meshes**, reduced on a grid of at most a pixel, blue-noise leaves, dissolving into the impostor with the desktop's own per-pixel random numbers | `near` |
-| down to a 2 px crown | **the desktop's impostor ray march, in a fragment shader**: boxes (rectangles beyond 192 m) rasterised, each pixel marching the baked depth of the tree's 144 views as the ray-tracing shader does; nearest first, in four depth slabs | `march` |
-| under 2 px | **a compute point rasteriser**: 8-byte tree records in 256 m tiles, culled on the GPU, two atomic passes (depth, then tree) into a copy of the frame's depth | `far` |
-| every pixel | **the sun's shadow of every tree, traced**: the desktop's shadow ray marched through each tree's sun-facing impostor, found through a 2.5D grid of 8 m cells, over the whole forest | `shadows` |
-| the ground | sky light through the canopy from a **geometric-optical canopy model** (gap fraction from crown sizes and stand density) | `canopy` |
-| the picture | one temporal pass: the desktop's TAA while moving, a plain average while still | `near` |
-
-The handovers are exact, not blended: the march leaves a tree to the far field by the far
-field's own size test on the far record's quantised scale, so each tree is drawn by exactly one
-band.
-
-## What is new in it
-
-- **The desktop's ray-traced shadow without ray tracing.** The shadow ray of the desktop's
-  `impostor.rint` (a layered march through the sun-facing view of each tree it meets) in WGSL,
-  over a 2.5D grid with a pyramid of tree tops and 24-bit references with a height byte. Grid,
-  BVH and GPU-built grid gave pixel-identical pictures; the ground's shadow is within 0.5 to 1.8
-  levels of the desktop at 8 x 8 blocks. ([RESULTS-shadows.md](RESULTS-shadows.md))
-- **A geometric-optical canopy model** for the forest no pass resolves: light through a stand as
-  `exp(-x)`, x the crowns crossed from the atlases' covered areas, fitted on 84 desktop views.
-  ([canopy-study/REPORT.md](canopy-study/REPORT.md), [RESULTS-canopy.md](RESULTS-canopy.md))
-- **A compute point rasteriser with 8-byte tree records**: 16 million bare points in 0.77 ms
-  (one-pixel quads: 7.6 ms); the far field at 16 million trees under a millisecond.
-  ([RESULTS-far.md](RESULTS-far.md))
-- **The impostor march inside the rasteriser**: frame picks, steps, shell and coverage by chance as
-  the desktop's ray-tracing shader has them, in a fragment shader that writes its own depth;
-  albedo 1.24 levels from the desktop on opaque crown pixels. ([RESULTS-march.md](RESULTS-march.md))
-- **A lossless download**: the block-compressed atlases under brotli are a fifth of their size and
-  draw the same pixels. ([assets-study/REPORT.md](assets-study/REPORT.md))
-
-## What was tried and lost
-
-| idea | result |
-|---|---|
-| **Surfels and gaussian splats** instead of impostors | Beech as 1 M surfels: 6 to 18 levels from the impostor in every distance band, against a noise floor of 1.0 to 1.9; more points moved it only 2 to 3 levels. Fast (all 4 M trees as one species: 4.3 ms) and small (12.6 MB), but not the same trees. Sorted gaussians, stochastic transparency, hashed alpha and weighted blending were all measured. [RESULTS-splats.md](RESULTS-splats.md) |
-| Canopy height map for the far shadows | 6 levels worse than tracing every tree (17.4 against 11.5). Tracing the whole forest beat every handover distance tried (1, 2, 4 km) |
-| Thinning the far forest, the canopy model filling in | 0.2 levels worse on this benchmark, whose desktop forest does not thin |
-| Handing 2 to 4 px trees to the points | 0.16 levels for 0.09 ms: the handover stays at 2 px |
-| One shadow threshold per march instead of 16 | 0.8 to 2.1 ms faster, as close when still, noisier in motion (not measured): not the default |
-| KTX2 / Basis Universal atlases | every mode loses depth precision the march needs; UASTC is no smaller than brotli of the BC blocks |
-| Key views and depth warping, to send fewer of the 144 views | 96 to 98% of blocks still had to be sent: a crown's views are not views of one surface |
-| PCA over views, video codecs, a learned decoder, AVIF / WebP | each measured larger, or lossy where it shows ([assets-study/REPORT.md](assets-study/REPORT.md)) |
-
-## Run it
-
-**The demo: https://samg-coder.github.io/SmartImposter-WebGPU/** (a desktop browser with WebGPU;
-it downloads 420 to 730 MB). The site is the `gh-pages` branch; to run it locally, serve that
-branch with any static web server.
-
-```
-git clone --branch gh-pages --depth 1 https://github.com/SamG-Coder/SmartImposter-WebGPU site
-python -m http.server --directory site 8000
+```sh
+git submodule update --init vendor/smartimposter-webgpu
+rustup toolchain install 1.100.1 --profile minimal --target wasm32-unknown-unknown
+npm run engines:build -- --engine=smartimposter --require=smartimposter
 ```
 
-then open http://127.0.0.1:8000/. The page checks for WebGPU and BC texture compression, offers the
-forests this device's buffer limits can hold (16 million trees need one 386 MB buffer; WebGPU's
-default limit is 128 MiB), defaults to 4 million, shows the download (420 to 730 MB) and loads with a progress bar. Drag to look, W A S D to fly, Q E down and up,
-Shift fast, 1 to 6 the benchmark's views, P its camera path, H help. It always draws 1920 x 1080:
-no dynamic resolution, no upscaling.
+PGMaps generates its sixteen tree drawings and foliage sheet, supplies them with `--models=<absolute path>`, checks the returned bundle's model/source identities and file hashes, then stages it at `public/engines/smartimposter/`. The worker URL and browser protocol stay the same. No renderer code is imported into PGMaps' application bundle.
 
-`bench.html` on the same site is the benchmark page, with all its URL parameters (`scene`,
-`technique`, `bench`, `debug`, `station`, ...; [HARNESS.md](HARNESS.md)).
+The deployment path requires SmartImposter explicitly. Ordinary local `predev` may skip an uninitialized optional engine or unavailable Rust toolchain. An existing verified bundle can be reused without rebuilding; missing, tampered or stale bundle files trigger rebuilding.
 
-**Build it.** Rust with the `wasm32-unknown-unknown` target, `wasm-bindgen-cli` 0.2.130, Python 3
-with numpy and Pillow:
+## Standalone build
 
+Use Node 22 or newer, Python 3.11 or newer, Git, and the Rust toolchain in `toolchain.json`. The exact Node version in `.nvmrc` is required by `--release`; ordinary local builds record the actual supported Node version. The wrapper selects the configured Rust toolchain privately, so other Rust projects keep their own selection. wasm-bindgen must match the crate version exactly; the existing builder installs its pinned CLI into the disposable build tree if needed.
+
+```sh
+npm ci --ignore-scripts
+npm test
+python3 -m unittest discover -s tests -p 'test_*.py'
+python3 scripts/compose.py refresh --check
+npm run build:pgmaps-worker -- --example
+npm run verify:worker -- --verify dist-pgmaps-worker --profile example
 ```
-python tools/build_site.py --pack <a temperate8 pack folder>
+
+`--example` is deliberate: omitting both `--models` and `--example` fails. A PGMaps build must use its generated models, never silently substitute the example forest. For production assets:
+
+```sh
+npm run build:pgmaps-worker -- --models=/absolute/path/to/pgmaps-models.json --release
+npm run verify:worker -- --verify dist-pgmaps-worker --profile pgmaps --require-clean
+node scripts/verify-wasm.mjs dist-pgmaps-worker
 ```
 
-builds the WebAssembly and writes `site/`: the demo, the benchmark page, `pkg/` and the compressed
-pack (about 5 minutes the first time, on 16 threads). A pack is not in git:
-[HARNESS.md](HARNESS.md), "Getting a pack", exports one from the desktop engine's assets, and
-`tools/near_lods.py` adds the near meshes. To benchmark the site as it is served:
-`python tools/run_bench.py --site site --technique forest --scene 4m`.
+`dist-pgmaps-worker/engine-manifest.json` records the integration commit and dirty state, upstream and composed source identities, desktop pin, raw model-input SHA-256, actual toolchain, asset version, supported worker capabilities and every delivered file's SHA-256 and size. A production consumer must check the expected model hash and integration commit. File hashes detect corruption; a manifest is not a cryptographic signature from an independent publisher. Pin a release's trusted archive or manifest checksum when distributing a prebuilt artifact.
 
-**The desktop engine's sources** are the submodule `desktop/`, pinned to the commit the benchmark
-forests were grown with (`git clone --recursive`, or `git submodule update --init`). Only the
-export tool and the asset study need it: the export compiles the engine's own `world.rs`,
-`biome.rs`, `erosion.rs`, `catalog.rs`, `atlas.rs`, `asset.rs` and `bc7.rs` by path, so the
-exported forest is the engine's forest, and the forest cache key it shares with the engine is a
-hash of the first three. A pinned
-submodule keeps that true; a checkout beside this one could be at any commit. The harness and the
-demo do not need it.
+Use `--allow-dirty` only for an explicitly local preview. Such artifacts are marked dirty, never reused as a clean cache and rejected by normal consumers. `--release` rejects this override. `--force` bypasses worker reuse. Generated sources, caches and output stay under ignored `target/` and `dist-pgmaps-worker/`.
 
-## What is here
+For a standalone page after building, run:
 
-| path | what |
-|---|---|
-| `harness/` | the WebGPU harness (Rust to WASM on `wgpu`), every technique in `src/techniques/`, the pages in `www/`; [HARNESS.md](HARNESS.md) has the pack format, the benchmark protocol and the rules |
-| `harness/src/techniques/tz_forest.rs`, `forest/` | the combined renderer |
-| `export/` | writes the pack from the desktop engine's assets |
-| `sitepack/`, `tools/build_site.py` | the site and its compressed pack |
-| `tools/` | build, serve, benchmark (`run_bench.py`), desktop reference pictures, `compare.py`, the GPU lock |
-| `bench/protocol.json`, `reference/` | the six views and the path; the desktop's pictures of them |
-| `RESULTS*.md` | every experiment, a table per technique; `forest-runs/`, `shadow-runs/`, `march-runs/`, `far-results/`, `results-near/`, `forest-pictures/` the run files they cite |
-| `research/PAPERS.md` | the survey of papers that ranked the techniques |
-| `assets-study/`, `canopy-study/`, `splat-study/` | the download, canopy and splat studies |
-| `showcase/` | this page's pictures, the runs behind them, the clip |
+```sh
+python3 -m http.server 8462 --directory dist-pgmaps-worker
+```
 
-## What does not match the desktop
+Open `http://localhost:8462/` in a browser supporting WebGPU and BC compressed textures. This simple local server serves the already built output; use HTTPS in a hosted deployment. The adapter's original documentation is in `overlay/pgmaps/README.md`.
 
-- **The ground** is a stand-in: flat colours mixed by moisture and canopy, where the desktop paints
-  scanned materials. 18% of the pixels at 4 million and a third of the difference, 13 to 14
-  levels too bright. No roads; water is a flat tint.
-- **Grass at eye level**: the desktop's lawn layer and blades are not drawn, which makes `floor`
-  the worst of the six views (21.6).
-- **Near-mesh shadows come from the trees' impostors**, not from the meshes.
-- **Sampling**: the desktop renders 1281 x 720 and rebuilds it with DLSS Ray Reconstruction; this
-  renders 1920 x 1080 and averages, which keeps the per-pixel difference over the crowns at 9 to 10
-  levels where 8 x 8 blocks agree within 2.5.
-- **Motion is timed, not compared**: there is no desktop reference for moving frames.
-- **The desktop's own still picture drifts darker the longer it accumulates** (about 1 level by
-  64 frames, 8 by 1024: its running mean is kept in half floats), so every comparison is against
-  its 64-frame pictures.
+## Edit the adapter
 
-## What was tested where
+1. Edit the owned files under `overlay/pgmaps/`.
+2. Run `python3 scripts/compose.py refresh --write`. It reconstructs the source in isolation and updates current hashes/tree only after successful assembly.
+3. Review `upstream.lock.json` and `source-provenance.json` with the code change.
+4. Run the unit suites and the full worker build; check the browser on supported GPU hardware for rendering changes.
+5. Commit to this integration branch, then update PGMaps' submodule pin in a separate consumer change.
 
-- **One machine, one browser**: Edge 158 (D3D12 through Dawn) on Windows with an RTX 5080. No other
-  GPU, browser or operating system was tried.
-- Devices without BC texture compression (most phones) cannot draw the atlases; the page says so.
-  Phone formats were studied ([assets-study/REPORT.md](assets-study/REPORT.md)), not built.
-- GPU memory, about 1.8, 2.0 and 2.7 GB for 1, 4 and 16 million trees, is from the sizes the
-  renderer allocates, not read from the driver. A browser cannot tell a page how much memory the
-  GPU has, so the demo decides from buffer limits only; a device with the limits but not the memory
-  will fail to load, and the page then suggests a smaller forest.
-- The fps include the browser's 3 to 5 ms round trip and move from run to run; GPU ms is the
-  steadier number.
+Normal composition refuses stale hashes. `bootstrapProvenance` records the old fork that supplied the initial adapter; it does **not** force future code to equal that old fork. The initial composed tree is byte-identical to the previous working fork, so this migration does not intentionally change the renderer.
 
-## Credits and licence
+## Change a renderer hook or upgrade upstream
 
-The plant models are **Quixel Megascans from [Fab](https://www.fab.com)**, used under the Fab
-Standard License. They appear here only inside the demo's baked pack (impostor atlases, reduced
-meshes and block-compressed materials in this project's own format). **This repository does not
-license them to anyone**: the licence below covers the source code only, not the plant data, the
-pack, or pictures of it.
+The ordered array `patches` in `upstream.lock.json` is authoritative. Each entry has a purpose and removal condition. Compose a disposable checkout, modify/test the renderer there, and re-export only the relevant tracked renderer/metadata diff into the appropriate patch. Keep owned `pgmaps/` files in the overlay. Do not edit cached composed source in place and expect the wrapper to accept it: it refuses modified build source.
 
-The code is under the [MIT licence](LICENSE), as the desktop engine's is. The papers the
-techniques build on are in [research/PAPERS.md](research/PAPERS.md).
+For an upstream upgrade, choose a reviewed full commit ID, update `upstream.revision` and its Git tree, update the desktop pin if upstream changed that gitlink, and adapt the patch series. Run `refresh --write`, inspect the resulting diff, and test it. No build follows upstream `main` automatically. A patch conflict fails the upgrade without changing the accepted lock or previously staged bundle. Prefer upstreaming general renderer hooks to reduce the patch set over time.
+
+For offline composition against an already fetched source repository:
+
+```sh
+python3 scripts/compose.py compose --source /absolute/source/clone --out /absolute/new/checkout --test
+```
+
+`SMARTIMPOSTER_SOURCE` supplies that read-only local source to the build wrapper. It must contain the pinned upstream objects. The remote default uses a sparse checkout of the required code and avoids downloading unrelated benchmark media. The full upstream tree identity is retained, and every selected source file and changed file is checked. Existing output directories are refused by the composer.
+
+Explicit executable overrides are `SMARTIMPOSTER_PYTHON`, `SMARTIMPOSTER_CARGO`, `SMARTIMPOSTER_RUSTC` and `SMARTIMPOSTER_WASM_BINDGEN` (the original `PGMAPS_WASM_BINDGEN` also works). Overrides must still satisfy the version checks.
+
+## Tests and limits
+
+The automated source tests cover deterministic composition, changed overlays and lock refresh, stale hashes, patch failures, file tampering and refused overwrites. Artifact tests cover checksum/provenance/model checks, clean-source enforcement, complete asset inventories and retaining the previous target on rejection. The original scene-adapter tests run against the composed source.
+
+The worker build compiles Rust for `wasm32-unknown-unknown` with the `pgmaps` feature and Cargo's locked dependency graph. `scripts/verify-wasm.mjs` loads the actual generated JavaScript bindings and WASM module, decodes every compressed asset through Rust, and compares it byte for byte with Node's independent Brotli decoder. A native `cargo test` is not a substitute: this harness uses browser-only canvas APIs. Browser acceptance additionally needs an OffscreenCanvas/WebGPU scene, completed frames, nonblank pixels, camera/terrain/water checks and the site's actual GPU. Software WebGPU is useful for API and shader smoke checks; it does not establish hardware performance.
+
+SmartImposter remains a live road-view renderer. This project does not advertise analysis-sheet capture, ground/class/depth evidence or report eligibility that the worker has not implemented. PGMaps retains its existing evidence renderer contract.
+
+## Licenses
+
+See `LICENSE`, `THIRD_PARTY_NOTICES.md` and `source-provenance.json`. PGMaps supplies its own procedural model input and stages its license beside the worker. The source composer does not download demonstration model packs or unrelated benchmark media.

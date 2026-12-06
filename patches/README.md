@@ -1,0 +1,14 @@
+# Ordered upstream patches
+
+`upstream.lock.json` defines the order, allowed paths, SHA-256 checksum, purpose, and removal criteria for every patch. A patch is applied only after `git apply --check --index` succeeds against the result of the preceding patches. Patches may intentionally touch the same file in sequence.
+
+| Order | Patch | Purpose | Removal condition |
+| --- | --- | --- | --- |
+| 1 | `0001-pgmaps-renderer-harness.patch` | Carries the existing PGMaps Rust/WGSL integration: worker hooks, terrain/water data, vegetation dimensions and rendering changes. | Upstream supplies an equivalent supported renderer/worker API; generic fixes are accepted upstream and application behavior is moved into the owned adapter. |
+| 2 | `0002-build-and-docs.patch` | Retains integration-output ignores, the shallow desktop-submodule preference, and the PGMaps entry point in upstream documentation. | These changes are accepted upstream or the integration wrapper makes them unnecessary. |
+
+The initial patch contents were derived from upstream `a7097fd7947a1d15a3873a9575be92decb92c033` to the user's fork `19e2a3a70dec8f2d46e327bfc4c68c15e039cb28`. That historical fork is provenance, not the required result of every future build.
+
+Edit a patch or the owned `overlay/` files, review the changes, then run `python3 scripts/compose.py refresh --write` from the repository root (or supply `--source` for a prepared local upstream clone). Refresh applies the full series before updating the manifest. A stale lock, failed patch, unlisted patch, or path outside the integration allowlist stops verification. CI should run `refresh --check`; builds run the inexpensive `verify-inputs` check before using a cache.
+
+Adding/removing a patch requires explicitly updating the ordered `patches` list in the lock, including its purpose and removal criteria. Refresh calculates its actual changed paths and checksum. Keep application-owned additions in `overlay/` so that they can evolve without expanding the upstream patch unnecessarily.

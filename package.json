@@ -1,11 +1,15 @@
 {
-  "name": "smartimposter-pgmaps",
+  "name": "smartimposter-pgmaps-integration",
   "version": "0.1.0",
   "private": true,
   "type": "module",
+  "description": "Pinned SmartImposter renderer composition and worker distribution for PGMaps",
   "scripts": {
-    "build:pgmaps-worker": "node pgmaps/build.mjs",
-    "test:pgmaps": "node --test pgmaps/*.test.mjs",
-    "preview": "node pgmaps/serve.mjs"
+    "build:pgmaps-worker": "node scripts/build-worker.mjs",
+    "verify:worker": "node scripts/worker-artifact.mjs",
+    "test": "node --test tests/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=22"
   }
 }

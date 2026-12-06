@@ -1,6 +1,0 @@
-# pictures, packs and run folders are rebuilt by the tools; the numbers (json) are kept
-/results/desktop/
-/results/packs/
-/results/runs/
-/results/_*
-*.log

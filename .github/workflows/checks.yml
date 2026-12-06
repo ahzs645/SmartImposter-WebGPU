@@ -1,0 +1,26 @@
+name: Integration checks
+on:
+  push:
+    branches: [pgmaps-integration]
+  pull_request:
+    branches: [pgmaps-integration]
+permissions:
+  contents: read
+concurrency:
+  group: integration-checks-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  source-and-bundle:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - run: npm test
+      - run: python3 -m unittest discover -s tests -p 'test_*.py'
+      - name: Compose pinned upstream and run adapter tests
+        run: python3 scripts/compose.py compose --out "$RUNNER_TEMP/smartimposter-source" --test

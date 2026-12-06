@@ -1,1 +1,0 @@
-One shading lookup on one CPU thread (albedo+AO, normal, visibility, trilinear): 63 ns. With k basis images in place of each image: k times that (501 ns at k = 8, 1001 ns at k = 16). A decoder network (8 latent channels from two fetches, two hidden layers of 32, 6 outputs: 1,472 multiply-adds): 223 ns, 3.6x the plain lookup. (checksum 3348574.2)
