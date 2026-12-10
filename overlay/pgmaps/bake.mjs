@@ -48,6 +48,145 @@ function octahedral(x, y, z) {
   return [byte((u + 1) * 0.5), byte((v + 1) * 0.5)]
 }
 
+// A bough or leaf card split 2×2 (CARD_SPLIT), each part keeping its share of the spray picture and
+// tilted about its own centre, so a close crown reads as many small sprays instead of one flat sheet.
+// The parts overlap a little inside the card (never past its outer edge) so tilting opens no gaps,
+// and the card's outline and texture are unchanged. Done in metres, so a tilt is a true angle.
+const CARD_SPLIT = 2
+const CARD_OVERLAP = 0.04
+const CARD_TILT = [0.21, 0.45]
+const CARD_LIFT = 0.05
+
+function splitCards(mesh, seed) {
+  const { px, py, pz, nx, ny, nz, bark, uvs, indices } = mesh
+  let state = (seed * 0x9e3779b1) >>> 0
+  const rand = () => {
+    state = (state + 0x6d2b79f5) >>> 0
+    let t = Math.imul(state ^ (state >>> 15), 1 | state)
+    t ^= t + Math.imul(t ^ (t >>> 7), 61 | t)
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+  }
+  const out = { px: [...px], py: [...py], pz: [...pz], nx: [...nx], ny: [...ny], nz: [...nz], bark: [...bark], uvs: [...uvs], indices: [] }
+  const textured = (i) => uvs[i * 2] >= 0
+  let split = 0
+  for (let t = 0; t < indices.length; t += 3) {
+    const [a, b, c] = [indices[t], indices[t + 1], indices[t + 2]]
+    const d = indices[t + 5]
+    // A card is two triangles (a b c) (a c d) over four textured corners.
+    const card = t + 5 < indices.length && indices[t + 3] === a && indices[t + 4] === c
+      && textured(a) && textured(b) && textured(c) && textured(d)
+    if (!card) {
+      out.indices.push(a, b, c)
+      continue
+    }
+    t += 3
+    split++
+    const at = (arr, u, v) => (1 - u) * (1 - v) * arr[a] + u * (1 - v) * arr[b] + u * v * arr[c] + (1 - u) * v * arr[d]
+    const at2 = (k, u, v) => (1 - u) * (1 - v) * uvs[a * 2 + k] + u * (1 - v) * uvs[b * 2 + k] + u * v * uvs[c * 2 + k] + (1 - u) * v * uvs[d * 2 + k]
+    const e1 = [px[b] - px[a], py[b] - py[a], pz[b] - pz[a]]
+    const e2 = [px[d] - px[a], py[d] - py[a], pz[d] - pz[a]]
+    const normal = unit(cross(e1, e2))
+    const size = Math.sqrt(Math.hypot(...e1) * Math.hypot(...e2))
+    for (let j = 0; j < CARD_SPLIT; j++) for (let i = 0; i < CARD_SPLIT; i++) {
+      const u0 = Math.max(0, i / CARD_SPLIT - CARD_OVERLAP), u1 = Math.min(1, (i + 1) / CARD_SPLIT + CARD_OVERLAP)
+      const v0 = Math.max(0, j / CARD_SPLIT - CARD_OVERLAP), v1 = Math.min(1, (j + 1) / CARD_SPLIT + CARD_OVERLAP)
+      const cu = (u0 + u1) / 2, cv = (v0 + v1) / 2
+      const centre = [at(px, cu, cv), at(py, cu, cv), at(pz, cu, cv)]
+      // Rodrigues' rotation about an axis in the card's plane, then a small lift off it.
+      const spin = rand() * Math.PI * 2
+      const inPlane = unit(cross(normal, Math.abs(normal[1]) < 0.9 ? [0, 1, 0] : [1, 0, 0]))
+      const other = cross(normal, inPlane)
+      const axis = inPlane.map((x, k) => x * Math.cos(spin) + other[k] * Math.sin(spin))
+      const angle = (CARD_TILT[0] + (CARD_TILT[1] - CARD_TILT[0]) * rand()) * (rand() < 0.5 ? -1 : 1)
+      const cos = Math.cos(angle), sin = Math.sin(angle)
+      const rotate = (v) => {
+        const k = axis, dot = k[0] * v[0] + k[1] * v[1] + k[2] * v[2]
+        const kv = cross(k, v)
+        return [0, 1, 2].map((m) => v[m] * cos + kv[m] * sin + k[m] * dot * (1 - cos))
+      }
+      const lift = (rand() * 2 - 1) * CARD_LIFT * size
+      const first = out.px.length
+      for (const [u, v] of [[u0, v0], [u1, v0], [u1, v1], [u0, v1]]) {
+        const r = rotate([at(px, u, v) - centre[0], at(py, u, v) - centre[1], at(pz, u, v) - centre[2]])
+        out.px.push(centre[0] + r[0] + normal[0] * lift)
+        out.py.push(centre[1] + r[1] + normal[1] * lift)
+        out.pz.push(centre[2] + r[2] + normal[2] * lift)
+        const n = unit(rotate([at(nx, u, v), at(ny, u, v), at(nz, u, v)]))
+        out.nx.push(n[0]); out.ny.push(n[1]); out.nz.push(n[2])
+        out.bark.push(at(bark, u, v))
+        out.uvs.push(at2(0, u, v), at2(1, u, v))
+      }
+      out.indices.push(first, first + 1, first + 2, first, first + 2, first + 3)
+    }
+  }
+  if (!split) return null
+  // Keep only the corners still drawn: each split card's own four are replaced.
+  const remap = new Int32Array(out.px.length).fill(-1)
+  const kept = { px: [], py: [], pz: [], nx: [], ny: [], nz: [], bark: [], uvs: [], indices: [] }
+  for (const i of out.indices) {
+    if (remap[i] < 0) {
+      remap[i] = kept.px.length
+      for (const key of ['px', 'py', 'pz', 'nx', 'ny', 'nz', 'bark']) kept[key].push(out[key][i])
+      kept.uvs.push(out.uvs[i * 2], out.uvs[i * 2 + 1])
+    }
+    kept.indices.push(remap[i])
+  }
+  return kept
+}
+
+// The cards build draws each limb inside a crown as a four-sided tube in the crown's own shade
+// (bark weight between 0 and 1, no texture). Up close it reads as a flat brown plank through the
+// split sprays, so each limb is pulled toward its own axis: still a branch, a fraction as wide.
+const LIMB_THIN = 0.4
+
+export function thinLimbs(px, py, pz, bark, uvs, indices) {
+  const limb = (i) => bark[i] > 0 && bark[i] < 1 && !(uvs && uvs[i * 2] >= 0)
+  const parent = new Int32Array(px.length).map((_, i) => i)
+  const find = (i) => { while (parent[i] !== i) i = parent[i] = parent[parent[i]]; return i }
+  for (let t = 0; t < indices.length; t += 3) {
+    const [a, b, c] = [indices[t], indices[t + 1], indices[t + 2]]
+    if (limb(a) && limb(b) && limb(c)) { parent[find(b)] = find(a); parent[find(c)] = find(a) }
+  }
+  const groups = new Map()
+  for (let i = 0; i < px.length; i++) if (limb(i)) {
+    const r = find(i)
+    if (!groups.has(r)) groups.set(r, [])
+    groups.get(r).push(i)
+  }
+  let thinned = 0
+  for (const members of groups.values()) {
+    if (members.length < 6) continue
+    const m = [0, 0, 0]
+    for (const i of members) { m[0] += px[i]; m[1] += py[i]; m[2] += pz[i] }
+    m.forEach((_, k) => { m[k] /= members.length })
+    const cov = [0, 0, 0, 0, 0, 0, 0, 0, 0]
+    for (const i of members) {
+      const d = [px[i] - m[0], py[i] - m[1], pz[i] - m[2]]
+      for (let r = 0; r < 3; r++) for (let c = 0; c < 3; c++) cov[r * 3 + c] += d[r] * d[c]
+    }
+    let axis = [1, 1, 1]
+    for (let k = 0; k < 24; k++) axis = unit([0, 1, 2].map((r) => cov[r * 3] * axis[0] + cov[r * 3 + 1] * axis[1] + cov[r * 3 + 2] * axis[2]))
+    let along = 0, across = 0
+    for (const i of members) {
+      const d = [px[i] - m[0], py[i] - m[1], pz[i] - m[2]]
+      const s = d[0] * axis[0] + d[1] * axis[1] + d[2] * axis[2]
+      along = Math.max(along, Math.abs(s))
+      across = Math.max(across, Math.hypot(d[0] - axis[0] * s, d[1] - axis[1] * s, d[2] - axis[2] * s))
+    }
+    // Only a limb: something several times longer than it is wide.
+    if (along < 3 * across) continue
+    for (const i of members) {
+      const d = [px[i] - m[0], py[i] - m[1], pz[i] - m[2]]
+      const s = d[0] * axis[0] + d[1] * axis[1] + d[2] * axis[2]
+      px[i] = m[0] + axis[0] * s + (d[0] - axis[0] * s) * LIMB_THIN
+      py[i] = m[1] + axis[1] * s + (d[1] - axis[1] * s) * LIMB_THIN
+      pz[i] = m[2] + axis[2] * s + (d[2] - axis[2] * s) * LIMB_THIN
+    }
+    thinned++
+  }
+  return thinned
+}
+
 function shape(model) {
   const { id, positions, normals, bark, indices, uvs } = model
   if (!/^\w+$/.test(id) || positions.length !== normals.length || positions.length !== bark.length * 3) {
@@ -64,26 +203,40 @@ function shape(model) {
   const resolution = model.atlasResolution === 32 ? 32 : 64
   const alphaCut = finite(model.alphaCut) && model.alphaCut > 0 && model.alphaCut < 1 ? model.alphaCut : 0.45
 
-  const vcount = positions.length / 3
-  const px = new Float32Array(vcount)
-  const py = new Float32Array(vcount)
-  const pz = new Float32Array(vcount)
-  const nx = new Float32Array(vcount)
-  const ny = new Float32Array(vcount)
-  const nz = new Float32Array(vcount)
-  const lo = [Infinity, Infinity, Infinity]
-  const hi = [-Infinity, -Infinity, -Infinity]
+  let vcount = positions.length / 3
+  let px = new Float32Array(vcount)
+  let py = new Float32Array(vcount)
+  let pz = new Float32Array(vcount)
+  let nx = new Float32Array(vcount)
+  let ny = new Float32Array(vcount)
+  let nz = new Float32Array(vcount)
+  let barkWeights = Float32Array.from(bark)
+  let triangles = Uint32Array.from(indices)
+  let texture = uvs ? Float32Array.from(uvs) : null
   for (let i = 0; i < vcount; i++) {
-    const x = positions[i * 3] * width
-    const y = positions[i * 3 + 2] * height
-    const z = -positions[i * 3 + 1] * width
-    px[i] = x
-    py[i] = y
-    pz[i] = z
+    px[i] = positions[i * 3] * width
+    py[i] = positions[i * 3 + 2] * height
+    pz[i] = -positions[i * 3 + 1] * width
     const d = unit([normals[i * 3] / width, normals[i * 3 + 2] / height, -normals[i * 3 + 1] / width])
     nx[i] = d[0]
     ny[i] = d[1]
     nz[i] = d[2]
+  }
+  // Trees and shrubs: grass, ferns and herbs keep their narrow blade cards whole.
+  const split = texture && kind <= 1 && !solid
+    ? splitCards({ px, py, pz, nx, ny, nz, bark: barkWeights, uvs: texture, indices: triangles }, [...id].reduce((h, ch) => Math.imul(h ^ ch.charCodeAt(0), 16777619) >>> 0, 2166136261))
+    : null
+  if (split) {
+    vcount = split.px.length
+    ;[px, py, pz, nx, ny, nz, barkWeights, texture] = [split.px, split.py, split.pz, split.nx, split.ny, split.nz, split.bark, split.uvs]
+      .map((values) => Float32Array.from(values))
+    triangles = Uint32Array.from(split.indices)
+  }
+  if (texture && kind <= 1 && !solid) thinLimbs(px, py, pz, barkWeights, texture, triangles)
+  const lo = [Infinity, Infinity, Infinity]
+  const hi = [-Infinity, -Infinity, -Infinity]
+  for (let i = 0; i < vcount; i++) {
+    const x = px[i], y = py[i], z = pz[i]
     if (x < lo[0]) lo[0] = x
     if (y < lo[1]) lo[1] = y
     if (z < lo[2]) lo[2] = z
@@ -96,9 +249,9 @@ function shape(model) {
   return {
     id, kind, solid, height, width, lodScale, cull, texelScale, resolution, alphaCut,
     vcount, px, py, pz, nx, ny, nz,
-    bark: Float32Array.from(bark),
-    indices: Uint32Array.from(indices),
-    uvs: uvs ? Float32Array.from(uvs) : null,
+    bark: barkWeights,
+    indices: triangles,
+    uvs: texture,
     lo, hi, centre, radius,
     frame: radius * 1.014,
     foliage: model.palette.foliage.map(linear),
@@ -699,3 +852,8 @@ export async function bakePack({ models, spray }, directory, version) {
     files,
   }) + '\n')
 }
+
+// The model's prepared shape and its 144 views, for trials that measure a candidate model's
+// coverage against PGMaps' own (docs/forestry-visual-tools-trial/smartimposter-ez-tree-pine.md
+// in PGMaps). The bake above is the only path to a published view.
+export { shape, views }

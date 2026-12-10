@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { exampleScene } from './example.mjs'
-import { encodeForest, prepareScene } from './scene.mjs'
+import { encodeForest, lightFor, prepareScene, regionOf } from './scene.mjs'
 
 const variant = { id: 'spruce', width: 6, height: 16 }
 const fields = ['x', 'y', 'z', 'species', 'height', 'crownWidth', 'tone']
@@ -67,8 +67,13 @@ test('the coarse roadside forest is dense and fixed as the camera moves', () => 
   const corridor = { ...sparse, route: [[400, -1000], [400, 1000]] }
   const before = prepareScene({ ...src, liveTreeTiles: sparse }, [variant])
   const after = prepareScene({ ...src, liveTreeTiles: corridor }, [variant])
-  const count = (world) => world.coarse.filter(({ tile }) => tile === '2/0').length
-  assert(count(after) > 1.5 * count(before))
+  // Both hold the tile's crown closure; the corridor in more trees nearer their own crown width.
+  const stems = (world) => world.coarse.filter(({ tile }) => tile === '2/0')
+  const crownArea = (world) => stems(world).reduce((sum, { width }) => sum + Math.PI * width * width / 4, 0)
+  const meanWidth = (world) => stems(world).reduce((sum, { width }) => sum + width, 0) / stems(world).length
+  assert(stems(after).length > 1.2 * stems(before).length)
+  assert(meanWidth(after) < 0.9 * meanWidth(before))
+  assert(Math.abs(crownArea(after) / crownArea(before) - 1) < 0.1)
   const moved = prepareScene({ ...src, liveTreeTiles: corridor, camera: { position: [199, 200, 300] } }, [variant])
   assert.deepEqual(encodeForest(after).bytes, encodeForest(moved).bytes)
 })
@@ -172,4 +177,100 @@ test('converts stems in recent wildfire burns to charred snags and scatters cutb
   const prepared = prepareScene(src, variants)
   assert(prepared.detailed.length > 0 && prepared.detailed.every((s) => s.variant.id === 'burntSnag'))
   assert(prepared.props.some((p) => p.variant.id === 'fireweed' || p.variant.id === 'coniferSeedling'))
+})
+
+test('exposure adapts to a low or clouded sun by day and returns to night exposure after dusk', () => {
+  const at = (elevationDegrees, cloudCover = 0.25) => lightFor({ sunPosition: { azimuthDegrees: 180, elevationDegrees }, cloudCover })
+  // The light on level ground, exposed: a 17° winter sun is dimmer than a 38° summer sun, not black.
+  const shown = ({ intensity, exposure, sun }) => exposure * (intensity * Math.sin(sun.drawnElevation * Math.PI / 180) + 0.6)
+  const summer = at(38), winter = at(17.3), overcast = at(38, 0.9)
+  assert(summer.exposure >= 1.6 && winter.exposure > summer.exposure && overcast.exposure > summer.exposure)
+  assert.equal(at(38, 0).exposure, 1.6)
+  assert(shown(winter) < shown(summer) && shown(winter) > 0.7 * shown(summer))
+  assert(shown(overcast) < shown(summer))
+  assert.equal(at(-10).exposure, 1.35)
+  assert.equal(lightFor({ sunPosition: { azimuthDegrees: 0, elevationDegrees: 38 }, exposureStops: 1 }).exposure, 2 * at(38).exposure)
+})
+
+test('reads the region’s dryness from the stand’s species and the coast from the crest', () => {
+  const grid = (records) => ({ cells: Float64Array.from([0, 0, 1, -1]), records })
+  const interior = regionOf({ origin: { lng: -115.8, lat: 49.5 } }, [grid([
+    { species: [{ species: 'ponderosaPine', share: 0.5 }, { species: 'douglasFir', share: 0.5 }] },
+    { species: [{ species: 'westernLarch', share: 1 }] },
+  ])])
+  const wetBelt = regionOf({ origin: { lng: -118.2, lat: 51 } }, [grid([
+    { species: [{ species: 'westernRedcedar', share: 0.6 }, { species: 'hemlock', share: 0.4 }] },
+    { species: [{ species: 'spruce', share: 1 }] },
+  ])])
+  const island = regionOf({ origin: { lng: -124.6, lat: 49.3 } }, [grid([
+    { species: [{ species: 'douglasFir', share: 1 }] },
+    { species: [{ species: 'douglasFir', share: 1 }] },
+  ])])
+  assert(!interior.coastal && interior.dryness > 0.8)
+  assert(!wetBelt.coastal && wetBelt.dryness < 0.45)
+  assert(island.coastal && island.dryness <= 0.25)
+  assert.equal(regionOf({ origin: { lng: -122.7, lat: 54 } }, [{ cells: [], records: [] }]).dryness, 0.7)
+})
+
+test('lays a grass carpet on open ground along the drive, clear of the road and within the budget', () => {
+  const variants = [
+    { id: 'spruce', kind: 0, width: 6, height: 16 },
+    { id: 'dryGrass', kind: 3, width: 3, height: 0.55 },
+    { id: 'meadowGrass', kind: 3, width: 3, height: 0.6 },
+  ]
+  const side = 41
+  const src = smallScene()
+  src.origin = { lng: -115.8, lat: 49.5, elevationMeters: 900 }
+  src.terrain = {
+    west: -200, south: -200, spacing: 10, columns: side, rows: side,
+    heights: Array(side * side).fill(900),
+    canopy: Array(side * side).fill(0),
+    cover: Array.from({ length: side * side }, (_, i) => (i % side < side / 2 ? 3 : 5)),
+    stand: { cells: Array(side * side).fill(0), records: [{ species: [{ species: 'ponderosaPine', share: 1 }] }] },
+  }
+  src.trees = { fields, species: ['spruce'], data: [], count: 0 }
+  src.liveTreeTiles = { generation: 1, size: 256, route: [[-150, -150], [-150, 150]] }
+  const prepared = prepareScene(src, variants)
+  const { grass } = prepared
+  assert(grass.length > 1000)
+  assert(grass.every((p) => p.variant.id === 'dryGrass' && p.x < 6))  // herb ground only (to its cell's edge); none on the lake
+  const fromRoad = (p) => Math.hypot(p.x + 150, Math.max(0, Math.abs(p.y) - 150))
+  assert(grass.every((p) => fromRoad(p) >= 5 && fromRoad(p) <= 170))      // the road the drive follows stays clear
+  assert.equal(prepared.mask.data[3], Math.round(255 * prepared.region.dryness))
+  const encoded = encodeForest(prepared)
+  assert.equal(encoded.grass, grass.length)
+  assert.equal(encoded.count, grass.length)
+})
+
+test('the coarse forest draws the inventory crown closure, cell by cell', () => {
+  const side = 81
+  const closures = [0.15, 0.45, 0.75]
+  for (const height of [4, 18, 32]) {
+    for (const closure of closures) {
+      const src = smallScene()
+      src.trees = { fields, species: ['spruce'], data: [], count: 0 }
+      src.treeRadiusMeters = 0
+      src.terrain = {
+        west: -400, south: -400, spacing: 10, columns: side, rows: side,
+        heights: Array(side * side).fill(500),
+        canopy: Array(side * side).fill(closure),
+        cover: Array(side * side).fill(0),
+        stand: { cells: Array(side * side).fill(0), records: [{ heightMeters: height, species: [{ species: 'spruce', share: 1, heightMeters: height }] }] },
+      }
+      const { coarse } = prepareScene(src, [{ id: 'spruce', kind: 0, width: 6, height: 16 }, { id: 'spruceYoung', kind: 0, width: 3, height: 4 }])
+      // Crowns as discs on a 0.5 m raster over a 200 m square well inside the terrain.
+      const size = 400, cell = 0.5, covered = new Uint8Array(size * size)
+      for (const { x, y, width } of coarse) {
+        const r = width / 2
+        for (let gy = Math.max(0, Math.floor((y - r + 100) / cell)); gy <= Math.min(size - 1, Math.floor((y + r + 100) / cell)); gy++) {
+          for (let gx = Math.max(0, Math.floor((x - r + 100) / cell)); gx <= Math.min(size - 1, Math.floor((x + r + 100) / cell)); gx++) {
+            const dx = gx * cell + cell / 2 - 100 - x, dy = gy * cell + cell / 2 - 100 - y
+            if (dx * dx + dy * dy <= r * r) covered[gy * size + gx] = 1
+          }
+        }
+      }
+      const drawn = covered.reduce((sum, v) => sum + v, 0) / covered.length
+      assert(Math.abs(drawn - closure) < 0.08, `height ${height} m, closure ${closure}: drew ${drawn.toFixed(3)}`)
+    }
+  }
 })

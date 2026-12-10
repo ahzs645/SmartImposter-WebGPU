@@ -163,3 +163,22 @@ test('bakes >16 models with real SIPL kinds, mixed 32/64 resolution, voxel AO an
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+test('a limb inside a crown is pulled toward its axis, its length kept', async () => {
+  const { thinLimbs } = await import('./bake.mjs')
+  // A three-sided tube 2 m long and 0.2 m across, bark weight 0.6, untextured.
+  const ring = (z) => [0, 1, 2].map((k) => [0.1 * Math.cos(k * 2.0944), 0.1 * Math.sin(k * 2.0944), z])
+  const points = [...ring(0), ...ring(2)]
+  const px = Float32Array.from(points, (p) => p[0])
+  const py = Float32Array.from(points, (p) => p[1])
+  const pz = Float32Array.from(points, (p) => p[2])
+  const bark = new Float32Array(6).fill(0.6)
+  const uvs = new Float32Array(12).fill(-1)
+  const indices = Uint32Array.from([0, 1, 4, 0, 4, 3, 1, 2, 5, 1, 5, 4, 2, 0, 3, 2, 3, 5])
+  assert.equal(thinLimbs(px, py, pz, bark, uvs, indices), 1)
+  for (let i = 0; i < 6; i++) assert.ok(Math.abs(Math.hypot(px[i], py[i]) - 0.04) < 1e-6)
+  assert.deepEqual([...pz], [0, 0, 0, 2, 2, 2])
+  // Full bark (a stem) and textured cards are left alone.
+  const stem = Float32Array.from(points, (p) => p[0])
+  assert.equal(thinLimbs(stem, py.slice(), pz.slice(), new Float32Array(6).fill(1), uvs, indices), 0)
+})

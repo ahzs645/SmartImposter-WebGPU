@@ -464,7 +464,7 @@ index 7fbed4ecbe2fbf6e2101b5867814af788cd9d633..1b717f510b25f98c90f4cac40b54d266
      // (the record keeps the variant and the tint seed; these scenes have no dryness)
      o.id = vec2u(v.vid | (t.seed << 8u), 1u | (3u << 4u));
 diff --git a/harness/src/techniques/forest/light.wgsl b/harness/src/techniques/forest/light.wgsl
-index b5ec366b1ea10b4b42b25074081b819029c22096..e5ef79ece92600321f47ee27b0666e5e0f1c1ba2 100644
+index b5ec366b1ea10b4b42b25074081b819029c22096..886d4c84cadb0c84cb9ddfc4bdbcad7ed0bde8e7 100644
 --- a/harness/src/techniques/forest/light.wgsl
 +++ b/harness/src/techniques/forest/light.wgsl
 @@ -22,7 +22,7 @@ struct Params {
@@ -476,32 +476,41 @@ index b5ec366b1ea10b4b42b25074081b819029c22096..e5ef79ece92600321f47ee27b0666e5e
  @group(0) @binding(2) var<uniform> fu: ForestU;
  @group(0) @binding(3) var<uniform> P: Params;
  @group(0) @binding(4) var<uniform> cu: CanopyU;
-@@ -96,6 +96,24 @@ fn traced_share(t: f32) -> f32 {
+@@ -96,6 +96,33 @@ fn traced_share(t: f32) -> f32 {
  struct Lit {
      @location(0) colour: vec4f,
  }
-+// PGMaps supplies classified ground. Noise adds material variation within a class.
-+fn pgmaps_ground(world: vec3f, slope: f32, cover: f32, category: u32, age: f32) -> vec3f {
-+    var soil = vec3f(0.13, 0.105, 0.068);
++// PGMaps supplies classified ground (`category`, PGMaps' SCENE_COVER and 8 for roads) and the
++// region's dryness (`dry`: 1 the dry Interior's cured bunchgrass and needle litter, 0 the wet
++// coast's green meadow and moss). Noise adds patches and material variation within a class.
++// Within the grass carpet's reach (`near`, 1 at the eye, 0 past 170 m) the ground between tufts
++// is in their shade, so it does not show through them as a pale floor.
++fn pgmaps_ground(world: vec3f, slope: f32, cover: f32, category: u32, age: f32, dry: f32, near: f32) -> vec3f {
++    let patches = vnoise(world.xz * 0.19);
++    let grass = mix(vec3f(0.088, 0.13, 0.045), vec3f(0.155, 0.137, 0.07), dry)
++        * mix(vec3f(0.9, 1.04, 0.92), vec3f(1.08, 0.97, 0.9), patches)
++        * (1.0 - 0.32 * near);
++    let litter = mix(vec3f(0.08, 0.105, 0.044), vec3f(0.15, 0.118, 0.075), dry);
++    var soil = mix(litter, grass, 0.45);
 +    switch category {
-+        case 1u: { soil = vec3f(0.105, 0.136, 0.051); }
-+        case 2u: { soil = vec3f(0.085, 0.14, 0.039); }
-+        case 3u: { soil = vec3f(0.135, 0.173, 0.052); }
-+        case 4u: { soil = vec3f(0.21, 0.194, 0.173); }
-+        case 6u: { soil = mix(vec3f(0.24, 0.15, 0.071), vec3f(0.11, 0.155, 0.049), age); }
-+        case 7u: { soil = mix(vec3f(0.060, 0.046, 0.033), vec3f(0.135, 0.14, 0.055), age); }
-+        case 8u: { soil = vec3f(0.265, 0.229, 0.179); } // road
++        case 0u: { soil = mix(litter, grass, 0.18 * patches); }
++        case 1u: { soil = mix(litter, grass, 0.25 + 0.4 * patches); }
++        case 2u: { soil = mix(litter, grass, 0.45 + 0.3 * patches); }
++        case 3u: { soil = grass; }
++        case 4u: { soil = vec3f(0.25, 0.235, 0.21); }
++        case 6u: { soil = mix(vec3f(0.27, 0.18, 0.09), grass, smoothstep(0.0, 0.45, age)); }
++        case 7u: { soil = mix(vec3f(0.062, 0.048, 0.035), grass * 0.92, smoothstep(0.05, 0.6, age)); }
++        case 8u: { soil = vec3f(0.30, 0.265, 0.21); } // road
 +        default: {}
 +    }
-+    let texture = 0.8 + 0.29 * vnoise(world.xz * 0.55) + 0.11 * vnoise(world.xz * 4.7);
++    let texture = 0.8 + 0.26 * vnoise(world.xz * 0.55) + 0.1 * vnoise(world.xz * 4.7) + 0.06 * vnoise(world.xz * 13.0);
 +    let snow = frame.weather.y * (1.0 - smoothstep(0.12, 0.52, slope)) * (1.0 - 0.76 * cover);
 +    return mix(soil * texture, vec3f(0.69, 0.75, 0.79), snow);
 +}
-+
  
  @fragment
  fn fs(@builtin(position) fc: vec4f) -> Lit {
-@@ -132,7 +150,18 @@ fn fs(@builtin(position) fc: vec4f) -> Lit {
+@@ -132,7 +159,18 @@ fn fs(@builtin(position) fc: vec4f) -> Lit {
          alb = mix(alb, vec3f(0.035, 0.065, 0.02), m.a);
          alb = mix(alb, vec3f(0.20, 0.19, 0.18), max(smoothstep(0.3, 0.55, slope), smoothstep(1250.0, 1450.0, alt)));
          alb = mix(alb, vec3f(0.85), smoothstep(1650.0, 1800.0, alt) * (1.0 - smoothstep(0.45, 0.75, slope)));
@@ -516,12 +525,12 @@ index b5ec366b1ea10b4b42b25074081b819029c22096..e5ef79ece92600321f47ee27b0666e5e
 +            cover = material.r;
 +            if (category == 5u || category == 8u || gap_hides(frame, world, 0.0)) { cover = 0.0; }
 +            if (category != 5u) { water = 0.0; }
-+            alb = pgmaps_ground(world, slope, cover, category, material.b);
++            alb = pgmaps_ground(world, slope, cover, category, material.b, material.a, 1.0 - smoothstep(50.0, 170.0, t));
 +        }
          let ndl = dot(n, L);
          let inside = r2 < frame.params.z * frame.params.z * 1.02;
          var sun = 1.0 - 0.8 * cover;
-@@ -173,13 +202,28 @@ fn fs(@builtin(position) fc: vec4f) -> Lit {
+@@ -173,13 +211,28 @@ fn fs(@builtin(position) fc: vec4f) -> Lit {
          let sky_up = vec3f(0.13, 0.20, 0.36);
          let ground = vec3f(0.05, 0.06, 0.035);
          var col = alb / PI * E * max(ndl, 0.0) * sh + alb * mix(ground, sky_up, n.y * 0.5 + 0.5) * ao;
@@ -553,7 +562,7 @@ index b5ec366b1ea10b4b42b25074081b819029c22096..e5ef79ece92600321f47ee27b0666e5e
              crown_share *= 1.0 - shallow;
          }
          col = mix(col, crown_col, crown_share);
-@@ -210,7 +254,8 @@ fn fs(@builtin(position) fc: vec4f) -> Lit {
+@@ -210,7 +263,8 @@ fn fs(@builtin(position) fc: vec4f) -> Lit {
          wants_sun = dot(n_dir, L) > 0.0 || (vb.w > 0.5);
      } else {
          let alb = a.rgb * a.rgb;
@@ -697,7 +706,7 @@ index a50f7da17d0cc4eddb50cd1c159a364ea5ff59a2..d50ad4fcc9c9cebcea690fb2d88902af
      out.id = vec2u(v.ids.y, KIND_IMPOSTOR | (BAND_MARCH << 4u));
      out.depth = depth_of(dir, h.t);
 diff --git a/harness/src/techniques/forest/mesh.wgsl b/harness/src/techniques/forest/mesh.wgsl
-index b45adcbc9a5e2f1b9e3da4ff18b8e85a14026f8d..68335da05934fe4a974fdc6eec756f280f001425 100644
+index b45adcbc9a5e2f1b9e3da4ff18b8e85a14026f8d..4dd646e6233e4c1f4d08d151fcb341bea8560889 100644
 --- a/harness/src/techniques/forest/mesh.wgsl
 +++ b/harness/src/techniques/forest/mesh.wgsl
 @@ -26,11 +26,11 @@ struct TreeRec {
@@ -742,27 +751,65 @@ index b45adcbc9a5e2f1b9e3da4ff18b8e85a14026f8d..68335da05934fe4a974fdc6eec756f28
      o.index = v.index;
      return o;
  }
-@@ -270,6 +271,20 @@ fn mesh_color(v: MeshOut) -> MeshMat {
+@@ -228,6 +229,14 @@ fn mesh_color(v: MeshOut) -> MeshMat {
+     let dpy = dpdy(v.rel);
+     let dux = dpdx(v.uv);
+     let duy = dpdy(v.uv);
++    // PGMaps: generated relief, read here for its screen derivatives. Bark is furrowed along the
++    // stem (fine across, long up it); a leaf card's relief is its own spray picture's shading.
++    let bark_relief = smoothstep(0.22, 0.78, 0.72 * vnoise(v.p_plant.xz * 14.0 + vec2f(0.9, 0.6) * v.p_plant.y)
++        + 0.28 * vnoise(v.p_plant.xz * 37.0 + vec2f(2.3, 1.7) * v.p_plant.y));
++    let leaf_relief = ca.r / max(ca.a, 0.001);
++    let relief = select(bark_relief * 0.02, leaf_relief * 0.006, (flags & 128u) != 0u);
++    let dhx = dpdx(relief);
++    let dhy = dpdy(relief);
+ 
+     let t = length(v.rel);
+     let d = v.rel / t;
+@@ -270,6 +279,26 @@ fn mesh_color(v: MeshOut) -> MeshMat {
          nrm_tex = bn.rgb;
          ao = pow(bn.b, 1.5);
      }
 +    if (fu.mode.w != 0u) {
 +        let woody = select(f32(leaf_id) / 63.0, 0.0, leaf);
 +        let palette = mix(info.leaf_tint.rgb, info.bark_tint.rgb, woody);
-+        var detail = 0.88 + 0.24 * vnoise(v.p_plant.xz * 4.0 + vec2f(v.p_plant.y * 3.0));
++        var detail = mix(1.0, 0.6 + 0.55 * bark_relief, woody);
 +        if (v.uv.x >= 0.0) {
 +            opacity = select(0.0, 1.0, ca.a >= 0.45);
-+            detail = 0.66 + 0.5 * ca.r / max(ca.a, 0.001);
++            detail = 0.66 + 0.5 * leaf_relief;
 +        }
-+        albedo = palette * tree_tint(seed, select(0.0, 1.0, leaf)) * detail;
-+        ao = select(0.85, 0.95, leaf);
++        // (a card's own shade of the crown's colour; its two triangles share the first corner's id)
++        let lr = pcg(leaf_id * 7919u + (v.ids.z & 0xFFFFFFu) * 104729u + 17u);
++        let hue = mix(vec3f(1.05, 1.0, 0.9), vec3f(0.95, 1.0, 1.07), f32(lr & 0xFFFFu) / 65535.0)
++            * mix(0.9, 1.1, f32(lr >> 16u) / 65535.0);
++        albedo = palette * tree_tint(seed, select(0.0, 1.0, leaf)) * detail * select(vec3f(1.0), hue, leaf);
++        if (underside) { albedo *= vec3f(1.12, 1.1, 1.16); }
++        ao = select(mix(0.62, 0.9, bark_relief), 0.95, leaf);
 +        trans = select(vec3f(0.0), albedo * info.trans.rgb, leaf);
 +        nrm_tex = vec3f(0.5, 0.5, 1.0);
++        // (no sheen: on a generated spray the highlight lands on whole cards as white flecks)
 +        glossy = false;
 +    }
      // normal map (DirectX convention); the back of a leaf sees the mirrored bumps
      let xy = nrm_tex.rg * 2.0 - 1.0;
      let z = sqrt(max(1.0 - dot(xy, xy), 0.0));
+@@ -277,6 +306,16 @@ fn mesh_color(v: MeshOut) -> MeshMat {
+     n = normalize(T * xy.x + B * xy.y + nb * z);
+     if (underside) { n = -n; }
+ 
++    if (fu.mode.w != 0u) {
++        // Bump from the relief's screen derivatives (a surface gradient: bark has no uv frame),
++        // faded out by the distance where its furrows are finer than a pixel.
++        let sigma_s = cross(dpy, n);
++        let sigma_t = cross(n, dpx);
++        let det_b = dot(dpx, sigma_s);
++        let grad = sign(det_b) * (dhx * sigma_s + dhy * sigma_t);
++        let strength = 1.0 - smoothstep(18.0, 55.0, t);
++        if (abs(det_b) > 1e-20) { n = normalize(abs(det_b) * n - strength * grad); }
++    }
+     // ---- main.rgen: the shading normal of a triangle hit; the light itself is the lighting pass's
+     if (dot(n, ng) < 0.0) { n = -n; }
+     let nv = dot(n, -d);
 diff --git a/harness/src/techniques/forest/near.rs b/harness/src/techniques/forest/near.rs
 index b58e9c01a17684887fe01cd159035b6123e9bf17..add5692530fa7445b6e226af7a0332b98d2f6059 100644
 --- a/harness/src/techniques/forest/near.rs

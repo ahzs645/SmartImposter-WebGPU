@@ -6,9 +6,26 @@ const TREATED_FIELDS = ['x', 'y', 'z', 'kind', 'length', 'diameter', 'heading']
 const MAX_COARSE_GRID = 240
 const CORRIDOR_METRES = 480
 const MAX_CORRIDOR_CELLS = 96_000
+// The coarse forest holds each cell's inventory crown closure, as PGMaps' own road view does
+// (`crownWidthForClosure`, forest.ts): stems at the tree's own crown width as far as a cell's
+// share allows, then wider crowns, one stem standing for a clump. Closure is 1 − exp(−N·a) for
+// crowns falling at random; stems on a jittered grid overlap less, so the crown area is shrunk
+// (GRID_CROWN_AREA, measured on PGMaps' raster test) to draw the closure asked for.
+const COARSE_STEMS_PER_CELL = 6
+const COARSE_STEM_BUDGET = 280_000
+const GRID_CROWN_AREA = 0.8
+const MAX_CROWN_TO_HEIGHT = 3
+const MAX_DRAWN_CLOSURE = 0.9
 const MAX_STEMS = 500_000
 const MAX_GROUND_PLANTS = 45_000
 const GROUND_RADIUS_METRES = 360
+const GRASS_NEAR_METRES = 60
+const GRASS_FAR_METRES = 170
+const GRASS_NEAR_STRIDE = 1.9
+const GRASS_FAR_STRIDE = 3.6
+const MAX_GRASS_PATCHES = 110_000
+const ROAD_CLEAR_METRES = 5
+const ROUTE_BUCKET_METRES = 64
 const WATER_BANK_METRES = 0.5
 const WATER_INTERIOR_METRES = 64
 const WATER_INTERIOR_ADJUST_METRES = 4
@@ -37,6 +54,35 @@ const block = (magic, size, version = 1) => {
   const view = new DataView(bytes.buffer)
   view.setUint32(4, version, true)
   return { bytes, view }
+}
+
+// Light on level ground: the sun's share plus the sky's, which the lighting pass holds fixed.
+const groundLight = (intensity, elevation) => intensity * Math.max(0, Math.sin(elevation * Math.PI / 180)) + 0.6
+// A camera adapts as the light falls, so a low winter sun or an overcast day reads dim rather than
+// black: exposure rises by part of the light's fall from a clear 38° sun (BASE_EXPOSURE there), at
+// most ADAPT_MAX times. Through twilight it returns to the night exposure, because the lighting
+// pass's sky light does not dim with the sun.
+const BASE_EXPOSURE = 1.6
+const NIGHT_EXPOSURE = 1.35
+const REFERENCE_LIGHT = groundLight(3.8, 38)
+const ADAPT_POWER = 0.6
+const ADAPT_MAX = 2.2
+
+export function lightFor(env = {}) {
+  const asked = env.sunPosition ?? { azimuthDegrees: 155, elevationDegrees: 35 }
+  const drawnElevation = env.sun === 'daylight' ? Math.max(6, asked.elevationDegrees) : asked.elevationDegrees
+  const cloud = env.cloudCover ?? 0.25
+  const visibility = env.visibilityKm ?? 55
+  const intensity = drawnElevation > 0 ? (0.9 + 3.7 * Math.sqrt(Math.sin(drawnElevation * Math.PI / 180))) * (1 - 0.72 * cloud) : 0
+  const daylight = clamp((drawnElevation + 4) / 8, 0, 1)
+  const fall = clamp((REFERENCE_LIGHT / groundLight(intensity, drawnElevation)) ** ADAPT_POWER, 1, ADAPT_MAX)
+  const exposure = lerp(NIGHT_EXPOSURE, BASE_EXPOSURE * fall, daylight) * 2 ** (env.exposureStops ?? 0)
+  const sun = { elevation: asked.elevationDegrees, azimuth: asked.azimuthDegrees, drawnElevation, drawnAzimuth: asked.azimuthDegrees, exposure }
+  return {
+    sun, intensity, exposure, cloud, snow: env.ground === 'snow' ? 1 : 0,
+    extinction: visibility >= 1000 ? 0 : 3.912 / (Math.max(0.1, visibility) * 1000),
+    wind: env.windMs ?? 1,
+  }
 }
 
 function readGrid(grid) {
@@ -191,10 +237,13 @@ function terrainOf(scene, grids) {
   }
 }
 
-function maskOf(scene, grids, half) {
+function maskOf(scene, grids, half, region) {
   // Cap the material texture at 1024². The mesh retains the actual DEM post spacing.
+  // R closure, G cover category, B disturbance age, A the region's dryness (one value).
   const size = 1024
   const data = new Uint8Array(size ** 2 * 4)
+  const dryness = Math.round(255 * region.dryness)
+  for (let i = 3; i < data.length; i += 4) data[i] = dryness
   const axes = Float32Array.from({ length: size }, (_, i) => ((i + 0.5) / size * 2 - 1) * half)
   const ages = new Map((scene.fires ?? []).map((fire) => [fire.year, clamp(fire.yearsSinceFire / 20, 0, 1)]))
   const put = (i, category, age) => {
@@ -399,26 +448,24 @@ function routeTiles(route, size, half) {
 function coarseForest(scene, grids, terrain, mask, byName) {
   const { half } = terrain
   const step = Math.max(14, Math.ceil(2 * half / MAX_COARSE_GRID))
-  const trees = []
   const xOrigin = scene.origin.lng * METRES_PER_DEGREE * Math.cos(scene.origin.lat * Math.PI / 180)
   const yOrigin = scene.origin.lat * METRES_PER_DEGREE
   const radius = scene.liveTreeTiles ? 0 : (scene.treeRadiusMeters ?? 0)
   const spacing = scene.liveTreeTiles?.size ?? 256
   const nearby = routeTiles(scene.liveTreeTiles?.route ?? [], spacing, half)
+  // First the cells with their stand and the stems each would need at its trees' own crown width.
+  const cells = []
   const place = (stride, west, south, east, north, inCorridor) => {
     const startX = Math.floor((xOrigin + west) / stride), startY = Math.floor((yOrigin + south) / stride)
     for (let row = startY; row * stride - yOrigin < north; row++) {
       for (let col = startX; col * stride - xOrigin < east; col++) {
-        const x = (col + 0.16 + 0.68 * random(col, row, 13)) * stride - xOrigin
-        const y = (row + 0.16 + 0.68 * random(col, row, 83)) * stride - yOrigin
+        const x = (col + 0.5) * stride - xOrigin
+        const y = (row + 0.5) * stride - yOrigin
         if (x < west || x >= east || y < south || y >= north) continue
         const tile = Math.floor(x / spacing) + '/' + Math.floor(y / spacing)
         if (nearby.has(tile) !== inCorridor) continue
-        if (Math.hypot(x, y) < radius) continue
-        const k = maskIndex(mask, x, y), closure = mask.data[k] / 255, cover = mask.data[k + 1]
-        if (cover === 5 || cover === 8 || closure <= 0.01 || random(col, row, 941) > Math.sqrt(closure)) continue
-        const z = terrain.coverage(x, y)
-        if (!finite(z)) continue
+        const k = maskIndex(mask, x, y), closure = Math.min(MAX_DRAWN_CLOSURE, mask.data[k] / 255), cover = mask.data[k + 1]
+        if (cover === 5 || cover === 8 || closure <= 0.01) continue
         let record
         for (const grid of grids) {
           const index = indexAt(grid, x, y)
@@ -426,18 +473,14 @@ function coarseForest(scene, grids, terrain, mask, byName) {
           record = grid.records[grid.cells[index]]
           break
         }
-        let seed = random(col, row, 1591)
-        const component = record?.species.find(({ share }) => (seed -= share) <= 0)
-        const species = component?.species ?? (random(col, row, 1319) < 0.65 ? 'spruce' : 'pine')
-        const height = (component?.heightMeters ?? record?.heightMeters ?? 17) * (0.85 + 0.3 * random(col, row, 554))
-        const selector = hash(col, row, 0x71a3)
-        const variant = speciesDrawing(byName, species, height < 7 ? 1 : 0, selector)
-        if (!variant || height <= 0) continue
-        const ratio = scene.species?.[species]?.crownRatio ?? 0.35
-        const width = height * ratio
-        const stem = { x, y, z, height, width, variant, yaw: treeYaw(x, y, scene.origin), tone: seed, tile }
-        const resolved = applyBurnState(stem, mask, byName)
-        if (resolved) trees.push(resolved)
+        const height = record?.heightMeters ?? record?.species?.[0]?.heightMeters ?? 17
+        const lead = record?.species?.[0]?.species ?? 'spruce'
+        const natural = height * (scene.species?.[lead]?.crownRatio ?? 0.35)
+        const crownArea = stride * stride * -Math.log(1 - closure) * GRID_CROWN_AREA
+        const wanted = crownArea / (Math.PI * natural * natural / 4)
+        // Where one tree's own crown is more than the cell's share, the cell holds one only so often.
+        if (wanted < 1 && random(col, row, 941) > wanted) continue
+        cells.push({ col, row, stride, west, south, east, north, closure, record, crownArea: Math.max(crownArea, Math.PI * natural * natural / 4), stems: clamp(Math.ceil(wanted), 1, COARSE_STEMS_PER_CELL) })
       }
     }
   }
@@ -447,13 +490,186 @@ function coarseForest(scene, grids, terrain, mask, byName) {
     place(denseStep, Math.max(-half, col * spacing), Math.max(-half, row * spacing),
       Math.min(half, (col + 1) * spacing), Math.min(half, (row + 1) * spacing), true)
   }
+  // Over the budget, every cell gives up stems alike; its crowns widen to keep its closure.
+  const wanted = cells.reduce((sum, cell) => sum + cell.stems, 0)
+  const share = Math.min(1, COARSE_STEM_BUDGET / Math.max(1, wanted))
+  const trees = []
+  for (const cell of cells) {
+    const { col, row, stride, record, crownArea } = cell
+    const count = share >= 1 ? cell.stems : Math.max(1, Math.floor(cell.stems * share + random(col, row, 2203)))
+    // A jittered sub-grid of the cell, its places taken in a fixed shuffled order.
+    const side = Math.ceil(Math.sqrt(count))
+    const order = Array.from({ length: side * side }, (_, i) => i)
+      .sort((a, b) => random(col * 16 + (a % 16), row, 3301 + a) - random(col * 16 + (b % 16), row, 3301 + b))
+    const sub = stride / side
+    const each = crownArea / count
+    for (let j = 0; j < count; j++) {
+      const salt = 7919 * j
+      const sx = order[j] % side, sy = Math.floor(order[j] / side)
+      const x = col * stride - xOrigin + (sx + 0.16 + 0.68 * random(col, row, 13 + salt)) * sub
+      const y = row * stride - yOrigin + (sy + 0.16 + 0.68 * random(col, row, 83 + salt)) * sub
+      if (x < cell.west || x >= cell.east || y < cell.south || y >= cell.north) continue
+      if (Math.hypot(x, y) < radius) continue
+      const z = terrain.coverage(x, y)
+      if (!finite(z)) continue
+      let seed = random(col, row, 1591 + salt)
+      const component = record?.species.find(({ share: part }) => (seed -= part) <= 0)
+      const species = component?.species ?? (random(col, row, 1319 + salt) < 0.65 ? 'spruce' : 'pine')
+      const height = (component?.heightMeters ?? record?.heightMeters ?? 17) * (0.85 + 0.3 * random(col, row, 554 + salt))
+      const selector = hash(col, row, 0x71a3 + salt)
+      const variant = speciesDrawing(byName, species, height < 7 ? 1 : 0, selector)
+      if (!variant || height <= 0) continue
+      const natural = height * (scene.species?.[species]?.crownRatio ?? 0.35)
+      const width = clamp(2 * Math.sqrt(each / Math.PI), 0.7 * natural, height * MAX_CROWN_TO_HEIGHT)
+      const tile = Math.floor(x / spacing) + '/' + Math.floor(y / spacing)
+      const stem = { x, y, z, height, width, variant, yaw: treeYaw(x, y, scene.origin), tone: seed, tile }
+      const resolved = applyBurnState(stem, mask, byName)
+      if (resolved) trees.push(resolved)
+    }
+  }
   return trees
+}
+
+// How dry the ground is, from the stand's own species (no BEC zone reaches the renderer), weighted by
+// the inventory cells they cover: 1 the dry Interior's ponderosa pine and larch, 0 the wet coast's
+// Sitka spruce. West of the Coast Mountains' crest (roughly) the coast's moisture caps it.
+const SPECIES_DRYNESS = {
+  ponderosaPine: 1, garryOak: 0.9, westernLarch: 0.85, douglasFir: 0.8, pine: 0.75, aspen: 0.7,
+  birch: 0.5, spruce: 0.45, fir: 0.4, blackSpruce: 0.4, cottonwood: 0.35,
+  hemlock: 0.15, westernRedcedar: 0.15, bigleafMaple: 0.15, yellowCedar: 0.1, redAlder: 0.1, sitkaSpruce: 0.05,
+}
+const coastCrestLongitude = (lat) => -121.4 - 1.15 * clamp(lat - 49, 0, 8)
+
+export function regionOf(scene, grids) {
+  const coastal = scene.origin.lng < coastCrestLongitude(scene.origin.lat)
+  let sum = 0, weight = 0
+  const grid = grids[0]
+  if (grid?.cells.length) {
+    const counts = new Map()
+    for (const cell of grid.cells) if (finite(cell) && cell >= 0) counts.set(cell, (counts.get(cell) ?? 0) + 1)
+    for (const [cell, count] of counts) {
+      for (const { species, share } of grid.records[cell]?.species ?? []) {
+        const dryness = SPECIES_DRYNESS[species]
+        if (dryness === undefined || !(share > 0)) continue
+        sum += dryness * share * count
+        weight += share * count
+      }
+    }
+  }
+  const fromStand = weight > 0 ? sum / weight : (coastal ? 0.15 : 0.7)
+  return { coastal, dryness: coastal ? Math.min(fromStand, 0.25) : fromStand }
+}
+
+// The distance from a point to the drive's route, through buckets of the segments within reach,
+// so a long drive stays cheap. Beyond `reach` (or with no route) it is Infinity.
+function routeDistance(route, reach) {
+  if (route.length < 2) return () => Infinity
+  const cell = ROUTE_BUCKET_METRES
+  const pad = Math.ceil(reach / cell)
+  const key = (c, r) => (c + 2048) * 4096 + r + 2048
+  const buckets = new Map()
+  for (let i = 1; i < route.length; i++) {
+    const [ax, ay] = route[i - 1], [bx, by] = route[i]
+    for (let c = Math.floor(Math.min(ax, bx) / cell) - pad; c <= Math.floor(Math.max(ax, bx) / cell) + pad; c++) {
+      for (let r = Math.floor(Math.min(ay, by) / cell) - pad; r <= Math.floor(Math.max(ay, by) / cell) + pad; r++) {
+        const k = key(c, r)
+        const list = buckets.get(k)
+        if (list) list.push(i)
+        else buckets.set(k, [i])
+      }
+    }
+  }
+  return (x, y) => {
+    const list = buckets.get(key(Math.floor(x / cell), Math.floor(y / cell)))
+    let best = Infinity
+    for (const i of list ?? []) {
+      const [ax, ay] = route[i - 1], [bx, by] = route[i]
+      const dx = bx - ax, dy = by - ay
+      const along = clamp(((x - ax) * dx + (y - ay) * dy) / (dx * dx + dy * dy || 1), 0, 1)
+      best = Math.min(best, Math.hypot(x - ax - along * dx, y - ay - along * dy))
+    }
+    return best <= reach ? best : Infinity
+  }
+}
+
+// How much of a cell's ground the grass carpet covers, by inventory cover (SCENE_COVER) and age.
+function grassShare(cover, closure, ageYears, dryness) {
+  switch (cover) {
+    case 0: return (1 - closure) ** 1.6 * (0.25 + 0.6 * dryness)
+    case 1: return 0.75 * (1 - 0.6 * closure)
+    case 2: return 0.55
+    case 3: return 0.95
+    case 4: return 0.12
+    case 6: return clamp((ageYears - 0.5) / 4, 0.1, 0.9)
+    case 7: return clamp((ageYears - 1) / 5, 0, 0.75)
+    default: return 0
+  }
+}
+
+// A carpet of generated grass patches along the drive (or round the camera of a still scene): a
+// dense band near the road and a sparser one beyond, where the ground's own colour carries on. The
+// road the drive follows stays clear. Patches nearest the road come first, so a trimmed carpet
+// loses its outer band.
+function grassCarpet(scene, terrain, mask, byName, region) {
+  const model = byName.get(region.dryness >= 0.5 ? 'dryGrass' : 'meadowGrass') ?? byName.get('dryGrass') ?? byName.get('meadowGrass')
+  if (!model) return []
+  const { half } = terrain
+  const route = scene.liveTreeTiles?.route ?? []
+  const [cx, cy] = scene.camera?.position ?? [0, 0]
+  const toRoute = routeDistance(route, GRASS_FAR_METRES)
+  const distance = route.length >= 2 ? toRoute : (x, y) => Math.hypot(x - cx, y - cy)
+  const segments = route.length >= 2 ? route.slice(1).map((end, i) => [route[i], end]) : [[[cx, cy], [cx, cy]]]
+  let length = 0
+  for (const [[ax, ay], [bx, by]] of segments) length += Math.hypot(bx - ax, by - ay)
+  const xOrigin = scene.origin.lng * METRES_PER_DEGREE * Math.cos(scene.origin.lat * Math.PI / 180)
+  const yOrigin = scene.origin.lat * METRES_PER_DEGREE
+  const patches = []
+  const tier = (stride, inner, outer, salt) => {
+    // Widen the stride where the drive is too long for the budget left.
+    const area = 2 * (outer - inner) * length + Math.PI * (outer * outer - inner * inner)
+    const room = MAX_GRASS_PATCHES - patches.length
+    if (room <= 0) return
+    stride *= Math.max(1, Math.sqrt(area / (stride * stride) / room))
+    const seen = new Set()
+    for (const [[ax, ay], [bx, by]] of segments) {
+      const west = Math.max(-half, Math.min(ax, bx) - outer), east = Math.min(half, Math.max(ax, bx) + outer)
+      const south = Math.max(-half, Math.min(ay, by) - outer), north = Math.min(half, Math.max(ay, by) + outer)
+      for (let row = Math.floor((yOrigin + south) / stride); row * stride - yOrigin < north; row++) {
+        for (let col = Math.floor((xOrigin + west) / stride); col * stride - xOrigin < east; col++) {
+          const k = col * 67108864 + row
+          if (seen.has(k)) continue
+          seen.add(k)
+          if (patches.length >= MAX_GRASS_PATCHES) return
+          const x = (col + 0.1 + 0.8 * random(col, row, 0x5a17 + salt)) * stride - xOrigin
+          const y = (row + 0.1 + 0.8 * random(col, row, 0x3c29 + salt)) * stride - yOrigin
+          const d = distance(x, y)
+          if (d <= inner || d > outer || (route.length >= 2 && d < ROAD_CLEAR_METRES)) continue
+          const m = maskIndex(mask, x, y)
+          const share = grassShare(mask.data[m + 1], mask.data[m] / 255, (mask.data[m + 2] / 255) * 20, region.dryness)
+          if (random(col, row, 0x7e41 + salt) >= share) continue
+          const z = terrain.coverage(x, y)
+          if (!finite(z)) continue
+          patches.push({
+            x, y, z,
+            height: model.height * (0.75 + 0.5 * random(col, row, 0x1b03 + salt)),
+            width: model.width * (0.8 + 0.45 * random(col, row, 0x2e57 + salt)),
+            tone: random(col, row, 0x4f11 + salt),
+            variant: model,
+            yaw: treeYaw(x, y, scene.origin),
+          })
+        }
+      }
+    }
+  }
+  tier(GRASS_NEAR_STRIDE, -1, GRASS_NEAR_METRES, 0)
+  tier(GRASS_FAR_STRIDE, GRASS_NEAR_METRES, GRASS_FAR_METRES, 0x101)
+  return patches
 }
 
 // Deterministic BC understory, cutblock regeneration, wetland sedge and boulder scatter driven
 // by VRI ground cover (`mask`), cutblock age, and wildfire age. Only places models present in
 // the baked pack (`byName`) and stays bounded to the near corridor / viewing radius.
-function groundLayer(scene, terrain, mask, byName) {
+function groundLayer(scene, terrain, mask, byName, region) {
   const hasGroundModels = ['salal', 'huckleberry', 'devilsClub', 'swordFern', 'brackenFern',
     'fireweed', 'sedgeGrass', 'coniferSeedling', 'boulder'].some((id) => byName.has(id))
   if (!hasGroundModels) return []
@@ -482,9 +698,15 @@ function groundLayer(scene, terrain, mask, byName) {
     const found = ids.map((id) => byName.get(id)).filter(Boolean)
     return found
   }
-  const shrubPool = pick('salal', 'huckleberry', 'shrub')
-  const herbPool = pick('sedgeGrass', 'brackenFern')
-  const forestFloor = pick('swordFern', 'salal', 'huckleberry', 'devilsClub')
+  // Salal and sword fern belong to the coast; the Interior wet belt keeps devil's club and ferns;
+  // the dry Interior's floor is mostly grass (the carpet) with scattered huckleberry.
+  const dry = !region.coastal && region.dryness >= 0.45
+  const shrubPool = region.coastal ? pick('salal', 'huckleberry', 'shrub') : pick('huckleberry', 'shrub')
+  const herbPool = dry ? pick('sedgeGrass') : pick('sedgeGrass', 'brackenFern')
+  const forestFloor = region.coastal ? pick('swordFern', 'salal', 'huckleberry', 'devilsClub')
+    : dry ? pick('huckleberry') : pick('devilsClub', 'huckleberry', 'swordFern', 'brackenFern')
+  const floorShare = dry ? 0.1 : 0.22
+  const toRoute = routeDistance(route, ROAD_CLEAR_METRES)
   const fireweed = byName.get('fireweed')
   const seedling = byName.get('coniferSeedling')
   const bracken = byName.get('brackenFern')
@@ -505,7 +727,7 @@ function groundLayer(scene, terrain, mask, byName) {
         const closure = mask.data[k] / 255
         const cover = mask.data[k + 1]
         const ageYears = (mask.data[k + 2] / 255) * 20
-        if (cover === 5 || cover === 8) continue
+        if (cover === 5 || cover === 8 || toRoute(x, y) < ROAD_CLEAR_METRES) continue
         const z = terrain.coverage(x, y)
         if (!finite(z)) continue
         const roll = random(col, row, 0x4a7b)
@@ -519,7 +741,7 @@ function groundLayer(scene, terrain, mask, byName) {
           variant = shrubPool[hash(col, row, 0x11) % shrubPool.length]
           height = variant.height * sizeJitter
           width = variant.width * sizeJitter
-        } else if (cover === 3 && herbPool.length && roll < 0.72) {
+        } else if (cover === 3 && herbPool.length && roll < (dry ? 0.25 : 0.72)) {
           // VRI herb / meadow / wetland: sedge grass swards and bracken fern.
           variant = herbPool[hash(col, row, 0x22) % herbPool.length]
           height = variant.height * sizeJitter
@@ -545,7 +767,7 @@ function groundLayer(scene, terrain, mask, byName) {
             variant = shrub
             height = variant.height * (0.55 + 0.45 * clamp(ageYears / 15, 0, 1))
             width = variant.width * (0.65 + 0.35 * clamp(ageYears / 15, 0, 1))
-          } else if (bracken && roll < 0.92) {
+          } else if (bracken && !dry && roll < 0.92) {
             variant = bracken
             height = variant.height * sizeJitter
             width = variant.width * sizeJitter
@@ -566,7 +788,7 @@ function groundLayer(scene, terrain, mask, byName) {
             height = variant.height * (0.5 + 0.4 * clamp(ageYears / 15, 0, 1))
             width = variant.width * (0.6 + 0.35 * clamp(ageYears / 15, 0, 1))
           }
-        } else if ((cover === 0 || cover === 1) && forestFloor.length && closure < 0.88 && roll < 0.22) {
+        } else if ((cover === 0 || cover === 1) && forestFloor.length && closure < 0.88 && roll < floorShare) {
           // Understory ferns, salal, huckleberry and devil's club under open/moderate canopy.
           if (Math.hypot(x, y) <= 220 || route.length > 0) {
             variant = forestFloor[hash(col, row, 0x77) % forestFloor.length]
@@ -594,17 +816,19 @@ export function prepareScene(scene, variants) {
   }
   const grids = [scene.terrain, scene.farTerrain, scene.skylineTerrain].filter(Boolean).map(readGrid)
   const terrain = terrainOf(scene, grids)
-  const mask = maskOf(scene, grids, terrain.half)
+  const region = regionOf(scene, grids)
+  const mask = maskOf(scene, grids, terrain.half, region)
   const byName = new Map(variants.map((variant, index) => [variant.id, { ...variant, index }]))
   const detailed = treesOf(scene.trees, byName, scene.origin, terrain, mask)
   const coarse = coarseForest(scene, grids, terrain, mask, byName)
   const props = [
     ...debrisOf(scene.debris, byName, scene.origin, terrain),
     ...treatedOf(scene.treated, byName, scene.origin, terrain),
-    ...groundLayer(scene, terrain, mask, byName),
+    ...groundLayer(scene, terrain, mask, byName, region),
   ]
+  const grass = grassCarpet(scene, terrain, mask, byName, region)
   return {
-    scene, terrain, detailed, coarse, props, mask,
+    scene, terrain, detailed, coarse, props, grass, mask, region,
     tileTrees(data, fields, species) {
       return treesOf({ data, fields, species }, byName, scene.origin, terrain, mask)
     },
@@ -612,11 +836,14 @@ export function prepareScene(scene, variants) {
 }
 
 export function encodeForest(prepared, tiles = new Map()) {
-  const { mask, terrain, coarse, detailed, props = [] } = prepared
+  const { mask, terrain, coarse, detailed, props = [], grass = [] } = prepared
   const all = detailed.concat(coarse.filter((stem) => !tiles.has(stem.tile)))
   for (const stems of tiles.values()) for (const stem of stems) all.push(stem)
   for (const stem of props) all.push(stem)
   if (all.length > MAX_STEMS) throw new RangeError('This preview exceeds the 500,000-stem worker budget.')
+  // Grass takes what the budget leaves, its outer band first to go.
+  const grassCount = Math.min(grass.length, MAX_STEMS - all.length)
+  for (let i = 0; i < grassCount; i++) all.push(grass[i])
 
   // SISC v2 orders: upright kind=0 trees first (`0..trees`), then upright non-trees (`trees..upright`),
   // then tilted/lying stems (`upright..upright+tilted`), followed by `far_mask`, followed by
@@ -680,6 +907,7 @@ export function encodeForest(prepared, tiles = new Map()) {
     trees: treeCount,
     upright: uprightCount,
     tilted: tiltedCount,
+    grass: grassCount,
     detailed: detailed.length + [...tiles.values()].reduce((sum, stems) => sum + stems.length, 0),
   }
 }

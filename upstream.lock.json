@@ -27,7 +27,7 @@
   "patches": [
     {
       "file": "patches/0001-pgmaps-renderer-harness.patch",
-      "sha256": "1d7f43f1f0cf9299ef557d506e446777eaf0d4ebc46759c313a394838bf66060",
+      "sha256": "8b8dfa69b4dc455c485b00923cbe81bd774429a2447f74975670401bc0bfbf2f",
       "paths": [
         "harness/Cargo.toml",
         "harness/build.rs",
@@ -111,16 +111,16 @@
       "file": "overlay/pgmaps/bake.mjs",
       "target": "pgmaps/bake.mjs",
       "mode": "100644",
-      "sha256": "21cd821bc7a2bed1b3be0f1b43abbe7c8b7f86bb75268a7bef25fd6127a495e4",
-      "blob": "df1ff2dcbca8f31ac2712f92323c3990c126927b",
+      "sha256": "0521c815945b85b86ae8bc918d82c2396fd8a1131e14a03f9e902ce3d8b4538a",
+      "blob": "f53bcabc2c2d62f29193837bab9ee2b90e1f7de4",
       "bootstrapSourceUrl": "https://github.com/ahzs645/SmartImposter-WebGPU/blob/19e2a3a70dec8f2d46e327bfc4c68c15e039cb28/pgmaps/bake.mjs"
     },
     {
       "file": "overlay/pgmaps/bake.test.mjs",
       "target": "pgmaps/bake.test.mjs",
       "mode": "100644",
-      "sha256": "9b33faec2433afbac508c7e5819bd66d3c8d315998baad933a8ae10048a519fa",
-      "blob": "bc1421247b4781707dce6808ad8ad21c0001ae49"
+      "sha256": "8d8370a91edcd2b1514cb1a4e7afa252a30d8821ac8eb2039e06b1c3e51069f6",
+      "blob": "15b1bf105df821cf1d9ed8a81e747456848ff88a"
     },
     {
       "file": "overlay/pgmaps/build.mjs",
@@ -158,24 +158,24 @@
       "file": "overlay/pgmaps/pgmaps-engine.js",
       "target": "pgmaps/pgmaps-engine.js",
       "mode": "100644",
-      "sha256": "f3601b263ee7c5d7c75a4c63d85a93e7e29dbfe052e4c94aa10cd30efe21dc7d",
-      "blob": "b9b181efce47b539305af58defa0f6a0f3431a49",
+      "sha256": "d00615cc51e2ee645776e442612b36dca02921cfdf5a1d8b234c181d5d40a211",
+      "blob": "ab80ea112ed3d813b1024c4b31e7c5f65d727d21",
       "bootstrapSourceUrl": "https://github.com/ahzs645/SmartImposter-WebGPU/blob/19e2a3a70dec8f2d46e327bfc4c68c15e039cb28/pgmaps/pgmaps-engine.js"
     },
     {
       "file": "overlay/pgmaps/scene.mjs",
       "target": "pgmaps/scene.mjs",
       "mode": "100644",
-      "sha256": "1937b792945c8d33379be4553579a3559c744ac13477a0fe4bd70caf3904ea4f",
-      "blob": "0019acc8337d2ef38c48fba85d8b3ce3a0d31fbe",
+      "sha256": "e3659ff4b13dd4e871465a2136ea1f75c65e957f2581e7dc4519449a98ca52ed",
+      "blob": "07cdd8d0fd5223f1f3002e50ecc197003efa26d8",
       "bootstrapSourceUrl": "https://github.com/ahzs645/SmartImposter-WebGPU/blob/19e2a3a70dec8f2d46e327bfc4c68c15e039cb28/pgmaps/scene.mjs"
     },
     {
       "file": "overlay/pgmaps/scene.test.mjs",
       "target": "pgmaps/scene.test.mjs",
       "mode": "100644",
-      "sha256": "e78983d16c609cbff3c00e3303a47848733cc26a4bc3c46f04e09fe2123cddb1",
-      "blob": "25deb4af745d1e32ea877016f188e0d9700634dc",
+      "sha256": "0fae12f2a09e243f2aa66a879ccd5026226d7eed72b32b71e023770f6068f32d",
+      "blob": "ce82f1a2191c8a4be4769b90ff71faf4c433c8e4",
       "bootstrapSourceUrl": "https://github.com/ahzs645/SmartImposter-WebGPU/blob/19e2a3a70dec8f2d46e327bfc4c68c15e039cb28/pgmaps/scene.test.mjs"
     },
     {
@@ -207,8 +207,8 @@
     "unchangedOmittedSubtrees": "Validated by pinned Git tree identity; unrelated benchmark/media bytes are not downloaded."
   },
   "composition": {
-    "expectedTree": "c44234694deb299fb6e4acb96db7f4cda3715485",
-    "inputsSha256": "e36e8b6fd237bad967778d9fac0395b9fb064d4b5ae3a54493f5b574e163e9f1",
+    "expectedTree": "9e9f810acbf133933a8fde4a20e2c56bfa5d80ed",
+    "inputsSha256": "f30402e2478ea277630b631bf9738b42690668184755539797288fe0f453838c",
     "commitIdentity": {
       "name": "Integration Builder",
       "email": "noreply@local.invalid",

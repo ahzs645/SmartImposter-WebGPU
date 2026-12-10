@@ -1,5 +1,5 @@
 import init, { Harness, take_errors, unbrotli } from './pkg/si_web_harness.js'
-import { encodeForest, prepareScene } from './scene.mjs'
+import { encodeForest, lightFor, prepareScene } from './scene.mjs'
 
 const ENGINE = 'smartimposter'
 const CAPABILITIES = ['packed-arrays', 'packed-arrays-v2', 'stand-components-v1', 'stand-fields-v1',
@@ -50,21 +50,6 @@ async function loadAssets(harness) {
     }))
   }
   return asset
-}
-
-function lightFor(env = {}) {
-  const asked = env.sunPosition ?? { azimuthDegrees: 155, elevationDegrees: 35 }
-  const drawnElevation = env.sun === 'daylight' ? Math.max(6, asked.elevationDegrees) : asked.elevationDegrees
-  const cloud = env.cloudCover ?? 0.25
-  const visibility = env.visibilityKm ?? 55
-  const intensity = drawnElevation > 0 ? (0.9 + 3.7 * Math.sqrt(Math.sin(drawnElevation * Math.PI / 180))) * (1 - 0.72 * cloud) : 0
-  const exposure = 1.35 * 2 ** (env.exposureStops ?? 0)
-  const sun = { elevation: asked.elevationDegrees, azimuth: asked.azimuthDegrees, drawnElevation, drawnAzimuth: asked.azimuthDegrees, exposure }
-  return {
-    sun, intensity, exposure, cloud, snow: env.ground === 'snow' ? 1 : 0,
-    extinction: visibility >= 1000 ? 0 : 3.912 / (Math.max(0.1, visibility) * 1000),
-    wind: env.windMs ?? 1,
-  }
 }
 
 let canvas, viewport, harness, assetPromise
