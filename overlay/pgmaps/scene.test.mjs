@@ -92,3 +92,84 @@ test('a lake can sit just below its DEM without flooding its banks', () => {
   assert(terrain.coverage(0, 0) < 100)
   assert.equal(terrain.coverage(80, 0), 102)
 })
+
+test('partitions upright trees, debris/stumps/snags, and tilted lying stems in SISC v2', () => {
+  const variants = [
+    { id: 'spruce', kind: 0, width: 6, height: 16 },
+    { id: 'spruce_v1', kind: 0, width: 6, height: 16 },
+    { id: 'debris', kind: 4, width: 1.5, height: 1 },
+    { id: 'stump', kind: 4, width: 0.45, height: 0.45 },
+    { id: 'log', kind: 4, width: 0.42, height: 12 },
+    { id: 'felled', kind: 0, width: 4.5, height: 16 },
+    { id: 'snag', kind: 4, width: 1.4, height: 10 },
+  ]
+  const src = smallScene()
+  // Add a second tree so variant 0/1 selection can trigger across stems.
+  src.trees = {
+    fields,
+    species: ['spruce'],
+    data: [0, 10, 310, 0, 25, 12, 0.8, 3, -5, 180, 0, 20, 8, 0.6],
+    count: 2,
+  }
+  src.debris = { fields: ['x', 'y', 'z', 'footprint'], count: 1, data: [-4, 2, 220, 2.2] }
+  src.treated = {
+    fields: ['x', 'y', 'z', 'kind', 'length', 'diameter', 'heading'],
+    kinds: ['stump', 'felled', 'log', 'snag'],
+    count: 4,
+    data: [
+      1, 1, 210, 0, 0.5, 0.4, 0,      // stump (upright non-tree)
+      2, 2, 210, 1, 14, 0.35, 45,     // felled (tilted)
+      -2, -2, 210, 2, 10, 0.3, 90,    // log (tilted east)
+      4, 4, 210, 3, 9, 0.4, 0,        // snag (upright non-tree)
+    ],
+  }
+  const prepared = prepareScene(src, variants)
+  const encoded = encodeForest(prepared)
+  const view = new DataView(encoded.bytes.buffer)
+  assert.equal(encoded.trees, 2)
+  assert.equal(encoded.upright, 5) // 2 trees + 1 debris + 1 stump + 1 snag
+  assert.equal(encoded.tilted, 2)  // 1 felled + 1 log
+  assert.equal(encoded.count, 7)
+  assert.equal(view.getUint32(8, true), 2)
+  assert.equal(view.getUint32(12, true), 5)
+  assert.equal(view.getUint32(16, true), 2)
+  // Verify tilted records carry non-zero up_x / up_z vectors and finite positive widths.
+  const tiltedStart = 48 + 5 * 24
+  const logOff = tiltedStart + 32 // second tilted record is the east-pointing log (heading 90°)
+  assert(view.getFloat32(logOff + 24, true) > 0.7, 'east-pointing log should have positive up_x')
+  assert(Math.abs(view.getFloat32(logOff + 28, true)) < 0.05, 'east-pointing log should have ~0 up_z')
+  const widthStart = tiltedStart + 2 * 32 + prepared.mask.data.length
+  assert.equal(encoded.bytes.length, widthStart + 7 * 4)
+  for (let i = 0; i < 7; i++) {
+    const w = view.getFloat32(widthStart + i * 4, true)
+    assert(Number.isFinite(w) && w > 0)
+  }
+})
+
+test('converts stems in recent wildfire burns to charred snags and scatters cutblock/understory flora', () => {
+  const variants = [
+    { id: 'spruce', kind: 0, width: 6, height: 16 },
+    { id: 'burntSnag', kind: 4, width: 2.2, height: 16 },
+    { id: 'fireweed', kind: 2, width: 0.9, height: 1.5 },
+    { id: 'coniferSeedling', kind: 1, width: 1.2, height: 2.0 },
+    { id: 'boulder', kind: 4, width: 2.0, height: 1.2 },
+  ]
+  const src = smallScene()
+  src.terrain = {
+    west: -40, south: -40, spacing: 10, columns: 9, rows: 9,
+    heights: Array(81).fill(200),
+    canopy: Array(81).fill(0.4),
+    cover: Array(81).fill(7),
+    burntYear: Array(81).fill(2023),
+  }
+  src.fires = [{ year: 2023, yearsSinceFire: 3 }]
+  src.trees = {
+    fields,
+    species: ['spruce'],
+    data: Array.from({ length: 12 }, (_, i) => [i * 3 - 18, 0, 200, 0, 20, 6, 0.5]).flat(),
+    count: 12,
+  }
+  const prepared = prepareScene(src, variants)
+  assert(prepared.detailed.length > 0 && prepared.detailed.every((s) => s.variant.id === 'burntSnag'))
+  assert(prepared.props.some((p) => p.variant.id === 'fireweed' || p.variant.id === 'coniferSeedling'))
+})

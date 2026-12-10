@@ -171,3 +171,31 @@ test('staging refuses overlapping paths and symlinks without altering their dest
   await symlink(join(bundle, 'scene.mjs'), join(bundle, 'aliased.mjs'))
   await assert.rejects(validateWorkerBundle(bundle), /Symlink in worker bundle/)
 })
+
+test('accepts up to 64 generated variants and rejects 65', async (t) => {
+  const { bundle } = await fixture(t)
+  const assetPath = join(bundle, 'assets/manifest.json')
+  const asset = JSON.parse(await readFile(assetPath, 'utf8'))
+  const addVariant = async (index) => {
+    const tag = String(index).padStart(2, '0')
+    asset.variants.push({ id: `v_${tag}`, kind: 0, height: 16, width: 6 })
+    for (const prefix of ['atlas', 'near']) {
+      const bytes = Buffer.alloc(16)
+      bytes.write(prefix === 'atlas' ? 'SIAT' : 'SINR')
+      bytes.writeUInt32LE(1, 4)
+      const name = `${prefix}_${tag}.bin`
+      asset.files[name] = bytes.length
+      await writeFile(join(bundle, 'assets', name + '.br'), brotliCompressSync(bytes))
+      await updateFileRecord(bundle, `assets/${name}.br`)
+    }
+  }
+  for (let i = 1; i < 20; i++) await addVariant(i)
+  await writeFile(assetPath, JSON.stringify(asset))
+  await updateFileRecord(bundle, 'assets/manifest.json')
+  await validateWorkerBundle(bundle)
+
+  for (let i = 20; i < 65; i++) await addVariant(i)
+  await writeFile(assetPath, JSON.stringify(asset))
+  await updateFileRecord(bundle, 'assets/manifest.json')
+  await assert.rejects(validateWorkerBundle(bundle), /Invalid generated asset variants/)
+})

@@ -375,7 +375,7 @@ index 993a05e53928d185848be92b23e98b7f42262302..430eab664c3a81a39df5ddfa37eec29e
  
      /// Every upright plant: the trees first (`..self.trees`), then shrubs and other small ones.
 diff --git a/harness/src/shaders/common.wgsl b/harness/src/shaders/common.wgsl
-index 446b98a36f90d13c7f4864e1f5285569f9f0326f..bf9c070c58962ce32480b347458d8ccbbe0408f1 100644
+index 446b98a36f90d13c7f4864e1f5285569f9f0326f..d8d31e19342701714b00b46b72ee67223ffcb595 100644
 --- a/harness/src/shaders/common.wgsl
 +++ b/harness/src/shaders/common.wgsl
 @@ -18,11 +18,24 @@ struct Frame {
@@ -431,6 +431,25 @@ index 446b98a36f90d13c7f4864e1f5285569f9f0326f..bf9c070c58962ce32480b347458d8ccb
      let T = exp(-beta * t);
      return col * T + haze_color(frame, d) * (1.0 - T);
  }
+@@ -182,7 +208,7 @@ fn dry_tint(alb: vec3f, dry: f32) -> vec3f {
+ struct Texel {
+     albedo_ao: vec4f,  // albedo atlas: rgb = sqrt(albedo), a = baked occlusion
+     normal: vec3f,     // unit normal in world space
+-    vis: vec4f,        // visibility atlas: x sky visibility a, y normal spread, z b.y / 3 + 0.5
++    vis: vec4f,        // visibility atlas: x sky visibility a, y normal spread, z b.y / 3 + 0.5, w baked leaf share
+ }
+ 
+ // Per plant: what the desktop's PlantRec.data and ImpostorInfo give the shading.
+@@ -200,7 +226,8 @@ fn shade_plant(frame: Frame, tx: Texel, look: PlantLook, sun_vis: f32, d: vec3f,
+     let alb = tx.albedo_ao.rgb * tx.albedo_ao.rgb;
+     let solid = look.species_class > 1.5;
+     let foliage_only = look.species_class > 0.5 && !solid;
+-    var leafiness = smoothstep(0.85, 1.0, alb.g / max(alb.r, 1e-4));
++    let guess = smoothstep(0.85, 1.0, alb.g / max(alb.r, 1e-4));
++    var leafiness = max(guess, tx.vis.a);
+     if (solid) { leafiness = 0.0; }
+     if (foliage_only) { leafiness = 1.0; }
+     var albedo = alb * tree_tint(look.seed, leafiness);
 diff --git a/harness/src/techniques/forest/far_gbuf.wgsl b/harness/src/techniques/forest/far_gbuf.wgsl
 index 7fbed4ecbe2fbf6e2101b5867814af788cd9d633..1b717f510b25f98c90f4cac40b54d2668dd45cdc 100644
 --- a/harness/src/techniques/forest/far_gbuf.wgsl
@@ -445,9 +464,18 @@ index 7fbed4ecbe2fbf6e2101b5867814af788cd9d633..1b717f510b25f98c90f4cac40b54d266
      // (the record keeps the variant and the tint seed; these scenes have no dryness)
      o.id = vec2u(v.vid | (t.seed << 8u), 1u | (3u << 4u));
 diff --git a/harness/src/techniques/forest/light.wgsl b/harness/src/techniques/forest/light.wgsl
-index b5ec366b1ea10b4b42b25074081b819029c22096..0348a6508109f1b8efa9d298de90e2ebf60be769 100644
+index b5ec366b1ea10b4b42b25074081b819029c22096..e5ef79ece92600321f47ee27b0666e5e0f1c1ba2 100644
 --- a/harness/src/techniques/forest/light.wgsl
 +++ b/harness/src/techniques/forest/light.wgsl
+@@ -22,7 +22,7 @@ struct Params {
+ }
+ 
+ @group(0) @binding(0) var<uniform> frame: Frame;
+-@group(0) @binding(1) var<uniform> variants: array<VariantInfo, 16>;
++@group(0) @binding(1) var<uniform> variants: array<VariantInfo, 64>;
+ @group(0) @binding(2) var<uniform> fu: ForestU;
+ @group(0) @binding(3) var<uniform> P: Params;
+ @group(0) @binding(4) var<uniform> cu: CanopyU;
 @@ -96,6 +96,24 @@ fn traced_share(t: f32) -> f32 {
  struct Lit {
      @location(0) colour: vec4f,
@@ -525,10 +553,29 @@ index b5ec366b1ea10b4b42b25074081b819029c22096..0348a6508109f1b8efa9d298de90e2eb
              crown_share *= 1.0 - shallow;
          }
          col = mix(col, crown_col, crown_share);
+@@ -210,7 +254,8 @@ fn fs(@builtin(position) fc: vec4f) -> Lit {
+         wants_sun = dot(n_dir, L) > 0.0 || (vb.w > 0.5);
+     } else {
+         let alb = a.rgb * a.rgb;
+-        let leafy = info.frame.w > 0.5 || smoothstep(0.85, 1.0, alb.g / max(alb.r, 1e-4)) > 0.5;
++        let guess = smoothstep(0.85, 1.0, alb.g / max(alb.r, 1e-4));
++        let leafy = info.frame.w > 0.5 || max(guess, vb.a) > 0.5;
+         n_dir = select(nb.xyz, -nb.xyz, dot(nb.xyz, d) > 0.0);
+         wants_sun = dot(n_dir, L) > 0.0 || (leafy && info.frame.w < 1.5);
+     }
 diff --git a/harness/src/techniques/forest/march.wgsl b/harness/src/techniques/forest/march.wgsl
-index a50f7da17d0cc4eddb50cd1c159a364ea5ff59a2..8a78daf57283bb1ae8e5d890967e913c214da255 100644
+index a50f7da17d0cc4eddb50cd1c159a364ea5ff59a2..d50ad4fcc9c9cebcea690fb2d88902af676dbd62 100644
 --- a/harness/src/techniques/forest/march.wgsl
 +++ b/harness/src/techniques/forest/march.wgsl
+@@ -10,7 +10,7 @@
+ // Always on: the frame-bounds skip and the depth slabs (both picture-neutral, RESULTS-march.md).
+ 
+ @group(0) @binding(0) var<uniform> frame: Frame;
+-@group(0) @binding(1) var<uniform> variants: array<VariantInfo, 16>;
++@group(0) @binding(1) var<uniform> variants: array<VariantInfo, 64>;
+ @group(0) @binding(2) var<uniform> fu: ForestU;
+ @group(0) @binding(3) var atlas_albedo: texture_2d_array<f32>;
+ @group(0) @binding(4) var atlas_normal: texture_2d_array<f32>;
 @@ -37,8 +37,8 @@ fn arc(n: vec3f, v: vec3f) -> vec3f {
      return v * n.y + cross(a, v) + a * (dot(a, v) / (1.0 + n.y));
  }
@@ -650,10 +697,10 @@ index a50f7da17d0cc4eddb50cd1c159a364ea5ff59a2..8a78daf57283bb1ae8e5d890967e913c
      out.id = vec2u(v.ids.y, KIND_IMPOSTOR | (BAND_MARCH << 4u));
      out.depth = depth_of(dir, h.t);
 diff --git a/harness/src/techniques/forest/mesh.wgsl b/harness/src/techniques/forest/mesh.wgsl
-index b45adcbc9a5e2f1b9e3da4ff18b8e85a14026f8d..c93cb8c6f186adc77ac43159ef2a0477d0409c3f 100644
+index b45adcbc9a5e2f1b9e3da4ff18b8e85a14026f8d..68335da05934fe4a974fdc6eec756f280f001425 100644
 --- a/harness/src/techniques/forest/mesh.wgsl
 +++ b/harness/src/techniques/forest/mesh.wgsl
-@@ -26,7 +26,7 @@ struct TreeRec {
+@@ -26,11 +26,11 @@ struct TreeRec {
      data: u32,
      plant: u32,
      first_part: u32,
@@ -662,6 +709,11 @@ index b45adcbc9a5e2f1b9e3da4ff18b8e85a14026f8d..c93cb8c6f186adc77ac43159ef2a0477
  }
  
  @group(0) @binding(0) var<uniform> frame: Frame;
+-@group(0) @binding(1) var<uniform> variants: array<VariantInfo, 16>;
++@group(0) @binding(1) var<uniform> variants: array<VariantInfo, 64>;
+ @group(0) @binding(2) var atlas_albedo: texture_2d_array<f32>;
+ @group(0) @binding(3) var atlas_normal: texture_2d_array<f32>;
+ @group(0) @binding(4) var atlas_depth: texture_2d_array<f32>;
 @@ -155,21 +155,22 @@ fn vs_mesh(v: MeshIn) -> MeshOut {
      let n_obj = oct_decode((vec2f(v.packed.xy) - 128.0) / 127.0);
      let n_plant = vec3f(dot(part.m0.xyz, n_obj), dot(part.m1.xyz, n_obj), dot(part.m2.xyz, n_obj));
@@ -991,7 +1043,7 @@ index c00cd6da759dcee24de337e4afa868baac856cf5..b20a84e22dfc69a747a105e1bc6cbd55
          var tx: Texel;
          tx.albedo_ao = textureLoad(g_albedo, px, 0);
 diff --git a/harness/src/techniques/t5_canopy.rs b/harness/src/techniques/t5_canopy.rs
-index 5ccf0d2bde267f52d01f5e835103ba02e33ae478..8eb48ffe7fd7f71d94d9615b67f239229b3abe4f 100644
+index 5ccf0d2bde267f52d01f5e835103ba02e33ae478..dcb311fbc8f45ee766db9d2771b64fc89e5c366b 100644
 --- a/harness/src/techniques/t5_canopy.rs
 +++ b/harness/src/techniques/t5_canopy.rs
 @@ -117,8 +117,36 @@ impl Config {
@@ -1031,6 +1083,15 @@ index 5ccf0d2bde267f52d01f5e835103ba02e33ae478..8eb48ffe7fd7f71d94d9615b67f23922
  
  pub(crate) fn f32s(b: &[u8], o: usize, n: usize) -> Vec<f32> {
      b[o..o + n * 4].chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect()
+@@ -254,7 +282,7 @@ pub(crate) struct CanopyU {
+     pub(crate) sun: [f32; 4],
+     pub(crate) tab: [f32; 4],
+     pub(crate) tab2: [f32; 4],
+-    pub(crate) vars: [[f32; 8]; 16],
++    pub(crate) vars: [[f32; 8]; 64],
+ }
+ 
+ const MAX_VARIANTS: usize = 64;
 @@ -324,13 +352,13 @@ pub(crate) fn build_height(world: &World, crowns: &[Crown], n: usize, origin: f3
          }
      }
@@ -1047,6 +1108,43 @@ index 5ccf0d2bde267f52d01f5e835103ba02e33ae478..8eb48ffe7fd7f71d94d9615b67f23922
          let sigma = c.sigma / p.scale * dense;
          let (gx, gz) = ((p.pos[0] - origin) / cell, (p.pos[2] - origin) / cell);
          if r < 0.75 * cell {
+@@ -539,7 +567,7 @@ impl Canopy {
+             let (a, b) = (&tabs.direct[v][si * row..(si + 1) * row], &tabs.direct[v][(si + 1) * row..(si + 2) * row]);
+             table.extend(a.chunks_exact(4).zip(b.chunks_exact(4)).map(|(x, y)| [x[0] + (y[0] - x[0]) * sf, x[1] + (y[1] - x[1]) * sf, x[2] + (y[2] - x[2]) * sf, x[3] + (y[3] - x[3]) * sf]));
+         }
+-        for v in 0..16 {
++        for v in 0..MAX_VARIANTS {
+             table.push(world.variants.get(v).map_or([0.0; 4], |x| [x.class(), x.impostor_trans[0], x.impostor_trans[1], x.impostor_trans[2]]));
+         }
+         let lit_offset = table.len();
+diff --git a/harness/src/techniques/t5_canopy_common.wgsl b/harness/src/techniques/t5_canopy_common.wgsl
+index 842accc85cb4c58036ca7b3e7fca1e4647ade5aa..144df82d7a334408fd62dadc628e502f68b463d2 100644
+--- a/harness/src/techniques/t5_canopy_common.wgsl
++++ b/harness/src/techniques/t5_canopy_common.wgsl
+@@ -18,7 +18,7 @@ struct CanopyU {
+     sun: vec4f,   // x tan of the sun's zenith angle, y, z the sun's horizontal direction (unit), w lit mode 4's extinction per crown crossed
+     tab: vec4f,   // tables: x view zenith steps, y azimuth steps, z offset of the lit table, w variants
+     tab2: vec4f,  // lit table: x cover steps, y view steps, z azimuth steps, w spare
+-    vars: array<VarInfo, 16>,
++    vars: array<VarInfo, 64>,
+ }
+ 
+ // The share of the trees that is still drawn at distance d (m).
+diff --git a/harness/src/techniques/t5_canopy_shade.wgsl b/harness/src/techniques/t5_canopy_shade.wgsl
+index 13e72d09f7d36ace74eaf90ebac16018dde4eaad..10c49a1cc851b828046c282c718741ef3ba390ed 100644
+--- a/harness/src/techniques/t5_canopy_shade.wgsl
++++ b/harness/src/techniques/t5_canopy_shade.wgsl
+@@ -387,8 +387,8 @@ fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+         let packed = u32(hit.w + 0.5);
+         look.seed = packed & 0x1FFFu;
+         look.dry = f32((packed >> 13u) & 15u) / 15.0;
+-        look.species_class = tables[i32(cu.tab.z) - 16 + variant].x;
+-        look.trans = tables[i32(cu.tab.z) - 16 + variant].yzw;
++        look.species_class = tables[i32(cu.tab.z) - 64 + variant].x;
++        look.trans = tables[i32(cu.tab.z) - 64 + variant].yzw;
+         var sun_vis = 1.0;
+         if (cu.opt0.x > 0.5) {
+             // (the desktop starts its shadow ray 0.05 m + 0.0002 x distance towards the sun)
 diff --git a/harness/src/techniques/tf_far.rs b/harness/src/techniques/tf_far.rs
 index 612b9a6aa1ab1af4e25cc2320a030e1b041828db..f9f702820702751aceace22091803bb21e4b2893 100644
 --- a/harness/src/techniques/tf_far.rs
@@ -1268,6 +1366,32 @@ index b54db9f62c69417b6c60f44d3a652a48ccc7a0d5..3f3448f8c5a8257183c86714d63f9319
      tx.vis = tables[o + 2u];
      var look: PlantLook;
      look.seed = t.seed;
+diff --git a/harness/src/techniques/tm_march.rs b/harness/src/techniques/tm_march.rs
+index 3f4112f171bd1633b9adb02b401986052d7ac870..485ecefe398f55b915d0725210d9a2f27ae0625b 100644
+--- a/harness/src/techniques/tm_march.rs
++++ b/harness/src/techniques/tm_march.rs
+@@ -157,7 +157,7 @@ struct VariantInfo {
+     bmax: [f32; 4],
+ }
+ 
+-const MAX_VARIANTS: usize = 16;
++const MAX_VARIANTS: usize = 64;
+ 
+ #[repr(C)]
+ #[derive(Clone, Copy, Pod, Zeroable)]
+diff --git a/harness/src/techniques/tm_march.wgsl b/harness/src/techniques/tm_march.wgsl
+index 158e3a2ee2ea7c53a3075772384777e9db147bf4..7c261acaa897e73f984ff07ce24a4bf3e6bc70af 100644
+--- a/harness/src/techniques/tm_march.wgsl
++++ b/harness/src/techniques/tm_march.wgsl
+@@ -29,7 +29,7 @@ struct MarchParams {
+ }
+ 
+ @group(0) @binding(0) var<uniform> frame: Frame;
+-@group(0) @binding(1) var<uniform> variants: array<VariantInfo, 16>;
++@group(0) @binding(1) var<uniform> variants: array<VariantInfo, 64>;
+ @group(0) @binding(2) var<uniform> mp: MarchParams;
+ @group(0) @binding(3) var atlas_albedo: texture_2d_array<f32>;
+ @group(0) @binding(4) var atlas_normal: texture_2d_array<f32>;
 diff --git a/harness/src/techniques/ts_shadows.rs b/harness/src/techniques/ts_shadows.rs
 index 0f2a21d53ee6263e4c682fdfdc48887397f91751..418a9ff31e230548c0227623be9cf1eef89b2b4d 100644
 --- a/harness/src/techniques/ts_shadows.rs
@@ -1304,7 +1428,7 @@ index 0f2a21d53ee6263e4c682fdfdc48887397f91751..418a9ff31e230548c0227623be9cf1ee
          let count = inst.len() as u32;
          let instances = ctx.buffer_with("shadows instances", wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::STORAGE, bytemuck::cast_slice(&inst));
 diff --git a/harness/src/techniques/tz_forest.rs b/harness/src/techniques/tz_forest.rs
-index 53870b53d3f6dc9475a5632ad522e5f6cb9979d8..f0b9253eac3c6cac4c497d3c290f6cecb670dc76 100644
+index 53870b53d3f6dc9475a5632ad522e5f6cb9979d8..a461dc90c566c2614d533848f988b9a481ba258f 100644
 --- a/harness/src/techniques/tz_forest.rs
 +++ b/harness/src/techniques/tz_forest.rs
 @@ -22,7 +22,7 @@ mod near_data;
@@ -1316,6 +1440,15 @@ index 53870b53d3f6dc9475a5632ad522e5f6cb9979d8..f0b9253eac3c6cac4c497d3c290f6cec
  use super::t5_near::temporal::Temporal;
  use super::tf_far::Far;
  use super::ts_shadows::build::{plant_boxes, Grid};
+@@ -141,7 +141,7 @@ struct ForestU {
+     thin: [f32; 4],
+ }
+ 
+-const MAX_VARIANTS: usize = 16;
++const MAX_VARIANTS: usize = 64;
+ const TRANS_GAIN: f32 = 8.0;
+ 
+ fn pack_yaw_scale(yaw: f32, scale: f32) -> u32 {
 @@ -151,9 +151,7 @@ fn pack_yaw_scale(yaw: f32, scale: f32) -> u32 {
      y | s << 16
  }
@@ -1385,7 +1518,12 @@ index 53870b53d3f6dc9475a5632ad522e5f6cb9979d8..f0b9253eac3c6cac4c497d3c290f6cec
          sum_top += a_top as f64;
          sum_side += a_side as f64;
          let ground = world.terrain.height_at(p.pos[0], p.pos[2]);
-@@ -436,12 +438,17 @@ fn canopy_data(ctx: &Ctx, world: &World, cfg: &Config) -> Canopy {
+@@ -432,16 +434,21 @@ fn canopy_data(ctx: &Ctx, world: &World, cfg: &Config) -> Canopy {
+         let (a, b) = (&tabs.direct[v][si * row..(si + 1) * row], &tabs.direct[v][(si + 1) * row..(si + 2) * row]);
+         table.extend(a.chunks_exact(4).zip(b.chunks_exact(4)).map(|(x, y)| [x[0] + (y[0] - x[0]) * sf, x[1] + (y[1] - x[1]) * sf, x[2] + (y[2] - x[2]) * sf, x[3] + (y[3] - x[3]) * sf]));
+     }
+-    for v in 0..16 {
++    for v in 0..MAX_VARIANTS {
          table.push(world.variants.get(v).map_or([0.0; 4], |x| [x.class(), x.impostor_trans[0], x.impostor_trans[1], x.impostor_trans[2]]));
      }
      let lit_offset = table.len();

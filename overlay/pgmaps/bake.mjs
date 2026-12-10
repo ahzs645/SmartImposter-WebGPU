@@ -5,13 +5,16 @@ import { mkdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 
 const SIDE = 12
-const RESOLUTION = 64
 const LEVELS = 3
-const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+const MAX_MODELS = 64
+const VOXEL_N = 20
+
+const finite = (value) => typeof value === 'number' && Number.isFinite(value)
+const clamp = (x, lo, hi) => Math.min(hi, Math.max(lo, x))
 const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 const unit = (a) => {
-  const length = Math.hypot(...a)
-  return length > 0 ? a.map((x) => x / length) : [0, 1, 0]
+  const length = Math.hypot(a[0], a[1], a[2])
+  return length > 0 ? [a[0] / length, a[1] / length, a[2] / length] : [0, 1, 0]
 }
 const byte = (x) => Math.max(0, Math.min(255, Math.round(x * 255)))
 const linear = (x) => x < 0.04045 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4
@@ -24,12 +27,25 @@ const make = (magic, length) => {
 const uints = (out, at, values) => values.forEach((value, i) => out.writeUInt32LE(value, at + i * 4))
 const floats = (out, at, values) => values.forEach((value, i) => out.writeFloatLE(value, at + i * 4))
 
-function octahedral(normal) {
-  const [x, y, z] = normal
+// 14 evenly-spaced sphere ray directions for fast deterministic crown-space AO & sky visibility.
+const AO_RAYS = [
+  [0, 1, 0],
+  [0, -1, 0],
+  [1, 0, 0], [-1, 0, 0], [0, 0, 1], [0, 0, -1],
+  [1, 1, 1], [-1, 1, 1], [1, 1, -1], [-1, 1, -1],
+  [1, -1, 1], [-1, -1, 1], [1, -1, -1], [-1, -1, -1],
+].map(unit)
+
+function octahedral(x, y, z) {
   const den = Math.abs(x) + Math.abs(y) + Math.abs(z) || 1
   let u = x / den, v = z / den
-  if (y < 0) [u, v] = [(1 - Math.abs(v)) * (Math.sign(u) || 1), (1 - Math.abs(u)) * (Math.sign(v) || 1)]
-  return [byte((u + 1) / 2), byte((v + 1) / 2)]
+  if (y < 0) {
+    const nu = (1 - Math.abs(v)) * (Math.sign(u) || 1)
+    const nv = (1 - Math.abs(u)) * (Math.sign(v) || 1)
+    u = nu
+    v = nv
+  }
+  return [byte((u + 1) * 0.5), byte((v + 1) * 0.5)]
 }
 
 function shape(model) {
@@ -37,28 +53,150 @@ function shape(model) {
   if (!/^\w+$/.test(id) || positions.length !== normals.length || positions.length !== bark.length * 3) {
     throw new Error('Invalid generated mesh for ' + id)
   }
-  const height = 16
-  const width = 6
-  const points = [], directions = []
-  const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity]
-  for (let i = 0; i < positions.length; i += 3) {
-    const point = [positions[i] * width, positions[i + 2] * height, -positions[i + 1] * width]
-    points.push(point)
-    directions.push(unit([normals[i] / width, normals[i + 2] / height, -normals[i + 1] / width]))
-    for (let a = 0; a < 3; a++) {
-      lo[a] = Math.min(lo[a], point[a])
-      hi[a] = Math.max(hi[a], point[a])
-    }
+  const kind = Number.isInteger(model.kind) && model.kind >= 0 && model.kind <= 4
+    ? model.kind : (model.solid === true ? 4 : 0)
+  const solid = model.solid === true || kind === 4
+  const height = finite(model.height) && model.height > 0 ? model.height : 16
+  const width = finite(model.width) && model.width > 0 ? model.width : 6
+  const lodScale = finite(model.lodScale) && model.lodScale > 0 ? model.lodScale : 1
+  const cull = finite(model.cull) && model.cull >= 0 ? model.cull : 0
+  const texelScale = finite(model.texelScale) && model.texelScale > 0 ? model.texelScale : 1
+  const resolution = model.atlasResolution === 32 ? 32 : 64
+  const alphaCut = finite(model.alphaCut) && model.alphaCut > 0 && model.alphaCut < 1 ? model.alphaCut : 0.45
+
+  const vcount = positions.length / 3
+  const px = new Float32Array(vcount)
+  const py = new Float32Array(vcount)
+  const pz = new Float32Array(vcount)
+  const nx = new Float32Array(vcount)
+  const ny = new Float32Array(vcount)
+  const nz = new Float32Array(vcount)
+  const lo = [Infinity, Infinity, Infinity]
+  const hi = [-Infinity, -Infinity, -Infinity]
+  for (let i = 0; i < vcount; i++) {
+    const x = positions[i * 3] * width
+    const y = positions[i * 3 + 2] * height
+    const z = -positions[i * 3 + 1] * width
+    px[i] = x
+    py[i] = y
+    pz[i] = z
+    const d = unit([normals[i * 3] / width, normals[i * 3 + 2] / height, -normals[i * 3 + 1] / width])
+    nx[i] = d[0]
+    ny[i] = d[1]
+    nz[i] = d[2]
+    if (x < lo[0]) lo[0] = x
+    if (y < lo[1]) lo[1] = y
+    if (z < lo[2]) lo[2] = z
+    if (x > hi[0]) hi[0] = x
+    if (y > hi[1]) hi[1] = y
+    if (z > hi[2]) hi[2] = z
   }
   const centre = lo.map((v, i) => (v + hi[i]) * 0.5)
-  const radius = Math.hypot(...hi.map((v, i) => v - centre[i]))
+  const radius = Math.hypot(hi[0] - centre[0], hi[1] - centre[1], hi[2] - centre[2]) || 1e-3
   return {
-    id, bark, indices, uvs, height, width, points, directions, lo, hi, centre, radius,
+    id, kind, solid, height, width, lodScale, cull, texelScale, resolution, alphaCut,
+    vcount, px, py, pz, nx, ny, nz,
+    bark: Float32Array.from(bark),
+    indices: Uint32Array.from(indices),
+    uvs: uvs ? Float32Array.from(uvs) : null,
+    lo, hi, centre, radius,
     frame: radius * 1.014,
     foliage: model.palette.foliage.map(linear),
     wood: model.palette.bark.map(linear),
-    solid: model.solid === true,
   }
+}
+
+// Fast 3D crown-space voxel occlusion field: computes per-voxel AO, upper-hemisphere visibility `va`,
+// and vertical visibility slope `vb_y` (encoded as `vb.y / 3 + 0.5`, matching desktop `bake.rgen`).
+function buildOcclusionGrid(p) {
+  const N = VOXEL_N
+  const total = N * N * N
+  const occ = new Float32Array(total)
+  const spanX = Math.max(p.hi[0] - p.lo[0], 1e-4)
+  const spanY = Math.max(p.hi[1] - p.lo[1], 1e-4)
+  const spanZ = Math.max(p.hi[2] - p.lo[2], 1e-4)
+  const invX = (N - 1) / spanX
+  const invY = (N - 1) / spanY
+  const invZ = (N - 1) / spanZ
+  const cellIndex = (x, y, z) => {
+    const ix = clamp(Math.floor((x - p.lo[0]) * invX + 0.5), 0, N - 1)
+    const iy = clamp(Math.floor((y - p.lo[1]) * invY + 0.5), 0, N - 1)
+    const iz = clamp(Math.floor((z - p.lo[2]) * invZ + 0.5), 0, N - 1)
+    return (iz * N + iy) * N + ix
+  }
+  const stamp = (x, y, z, weight) => {
+    const k = cellIndex(x, y, z)
+    occ[k] = Math.min(1, occ[k] + weight)
+  }
+  const idx = p.indices
+  for (let i = 0; i < idx.length; i += 3) {
+    const ia = idx[i], ib = idx[i + 1], ic = idx[i + 2]
+    const ax = p.px[ia], ay = p.py[ia], az = p.pz[ia]
+    const bx = p.px[ib], by = p.py[ib], bz = p.pz[ib]
+    const cx = p.px[ic], cy = p.py[ic], cz = p.pz[ic]
+    const ux = bx - ax, uy = by - ay, uz = bz - az
+    const vx = cx - ax, vy = cy - ay, vz = cz - az
+    const area2 = Math.hypot(uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx)
+    const woody = (p.bark[ia] + p.bark[ib] + p.bark[ic]) / 3
+    // Optical density per triangle scaled to voxel cell area so solid trunks and dense foliage both occlude.
+    const cellArea = ((spanX + spanY + spanZ) / (3 * N)) ** 2
+    const w = clamp((0.5 * area2 / Math.max(cellArea, 1e-5)) * (p.solid ? 0.55 : (0.14 + 0.22 * woody)), 0.03, 0.55)
+    stamp(ax, ay, az, w * 0.45)
+    stamp(bx, by, bz, w * 0.45)
+    stamp(cx, cy, cz, w * 0.45)
+    stamp((ax + bx + cx) / 3, (ay + by + cy) / 3, (az + bz + cz) / 3, w)
+  }
+
+  const ao = new Float32Array(total).fill(1)
+  const va = new Float32Array(total).fill(1)
+  const vby = new Float32Array(total).fill(0.5)
+  const decay = p.solid ? 0.55 : 0.42
+  for (let iz = 0; iz < N; iz++) {
+    for (let iy = 0; iy < N; iy++) {
+      for (let ix = 0; ix < N; ix++) {
+        const k = (iz * N + iy) * N + ix
+        if (occ[k] === 0) continue
+        let sumAll = 0
+        let sumUp = 0
+        let countUp = 0
+        let sumBy = 0
+        for (let r = 0; r < AO_RAYS.length; r++) {
+          const ray = AO_RAYS[r]
+          let tau = 0
+          // Start 1.15 cells out so a voxel does not self-occlude.
+          for (let step = 1; step < N; step++) {
+            const sx = ix + ray[0] * (step + 0.15)
+            const sy = iy + ray[1] * (step + 0.15)
+            const sz = iz + ray[2] * (step + 0.15)
+            if (sx < -0.5 || sy < -0.5 || sz < -0.5 || sx >= N - 0.5 || sy >= N - 0.5 || sz >= N - 0.5) break
+            const d = occ[(Math.round(sz) * N + Math.round(sy)) * N + Math.round(sx)]
+            if (d > 0) {
+              tau += d * decay
+              if (tau > 3.5) break
+            }
+          }
+          // Ground bounce below the plant foot (y = 0) slightly darkens downward rays.
+          if (ray[1] < -0.1) tau += 0.35 * (1 - iy / Math.max(N - 1, 1))
+          const trans = Math.exp(-tau)
+          sumAll += trans
+          if (ray[1] >= 0) {
+            sumUp += trans
+            countUp++
+          }
+          sumBy += trans * ray[1]
+        }
+        const meanAll = sumAll / AO_RAYS.length
+        const meanUp = sumUp / countUp
+        const by = 3 * (sumBy / AO_RAYS.length)
+        // Height bias inside the crown gives canopy tops crisp sky light and interiors depth.
+        const topBias = 0.88 + 0.12 * (iy / Math.max(N - 1, 1))
+        ao[k] = clamp((0.36 + 0.64 * meanAll) * topBias, 0.34, 1)
+        va[k] = clamp(0.18 + 0.82 * meanUp, 0.15, 1)
+        vby[k] = clamp(by / 3 + 0.5, 0, 1)
+      }
+    }
+  }
+  return { N, lo: p.lo, invX, invY, invZ, ao, va, vby }
 }
 
 function plantRecords(plants) {
@@ -68,131 +206,283 @@ function plantRecords(plants) {
     const at = 16 + i * 256
     result.write(p.id, at, 64)
     result.write(p.id, at + 64, 48)
-    uints(result, at + 112, [p.solid ? 4 : 0, 0])
-    floats(result, at + 120, [p.height, 1, 0, 1, ...p.lo, ...p.hi, ...p.centre, p.radius, p.frame, p.frame])
-    uints(result, at + 184, [SIDE, RESOLUTION, RESOLUTION, LEVELS, RESOLUTION])
+    uints(result, at + 112, [p.kind, 0])
+    floats(result, at + 120, [p.height, p.lodScale, p.cull, p.texelScale, ...p.lo, ...p.hi, ...p.centre, p.radius, p.frame, p.frame])
+    uints(result, at + 184, [SIDE, p.resolution, p.resolution, LEVELS, p.resolution])
     floats(result, at + 204, [...p.foliage, ...p.wood, 0.2, 0.29, 0.15, 0.08, 0.10, 0.035])
   }
   return result
 }
 
 function nearMesh(p) {
-  const result = make('SINR', 136 + 24 * p.points.length + 4 * p.indices.length)
-  uints(result, 8, [1, 1, 1, p.points.length, p.indices.length])
+  const result = make('SINR', 136 + 24 * p.vcount + 4 * p.indices.length)
+  uints(result, 8, [1, 1, 1, p.vcount, p.indices.length])
   floats(result, 28, [0.33, 1])
   uints(result, 40, [0, 1])
   floats(result, 48, [...p.centre, p.radius])
   uints(result, 64, [0, p.indices.length, 0])
   floats(result, 84, [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 1])
-  for (const [i, point] of p.points.entries()) {
+  for (let i = 0; i < p.vcount; i++) {
     const at = 136 + 24 * i
-    floats(result, at, point)
-    const material = p.bark[i] ? Math.round(p.bark[i] * 63) : 128 | (i & 63)
-    result.set([...octahedral(p.directions[i]), material, 255], at + 12)
-    floats(result, at + 16, p.uvs ? p.uvs.slice(i * 2, i * 2 + 2) : [-1, -1])
+    floats(result, at, [p.px[i], p.py[i], p.pz[i]])
+    // Never flag solid wood/rock/stump vertices as translucent green leaves.
+    const material = (p.solid || p.bark[i] > 0) ? Math.round(p.bark[i] * 63) : (128 | (i & 63))
+    const [ox, oz] = octahedral(p.nx[i], p.ny[i], p.nz[i])
+    result[at + 12] = ox
+    result[at + 13] = oz
+    result[at + 14] = material
+    result[at + 15] = 255
+    floats(result, at + 16, p.uvs ? [p.uvs[i * 2], p.uvs[i * 2 + 1]] : [-1, -1])
   }
-  uints(result, 136 + 24 * p.points.length, p.indices)
+  uints(result, 136 + 24 * p.vcount, p.indices)
   return result
 }
 
-// [sRGB-like sqrt(albedo), ambient occlusion, oct normal, signed depth, coverage].
-const PIXEL = 8
+// Rasterise all 144 hemispherical views at 2x supersampling with barycentric normals, bark/leaf
+// interpolation, voxel AO & sky visibility, then box-downsample to the target resolution so
+// 3D normal averaging yields true per-texel normal spread (`|mean n|`).
 function views(p, spray) {
-  const resolution = p.uvs ? RESOLUTION * 2 : RESOLUTION
+  const grid = buildOcclusionGrid(p)
+  const resolution = p.resolution * 2
   const size = SIDE * resolution
-  const channel = new Uint8Array(size ** 2 * PIXEL)
-  const depth = new Float32Array(size ** 2).fill(-Infinity)
-  const encodeTone = (rgb, light) => rgb.map((v) => byte(Math.sqrt(v * light)))
-  const paintColours = Array.from({ length: 64 }, (_, index) => {
-    const woody = index / 63
-    return p.foliage.map((value, k) => value * (1 - woody) + p.wood[k] * woody)
-  })
-  const normal = p.directions.map(octahedral)
-  const points = p.points.map((v) => v.map((n, i) => n - p.centre[i]))
+  const count = size * size
+  const rgb = new Uint8Array(count * 3)
+  const aoLeaf = new Uint8Array(count * 2) // [ao, leafShare]
+  const visRB = new Uint8Array(count * 2)  // [va, vb.y / 3 + 0.5]
+  const nrm = new Int8Array(count * 3)     // mean 3D normal * 127 (length = spread)
+  const depthByte = new Uint8Array(count)
+  const cov = new Uint8Array(count)
+  const depth = new Float32Array(count).fill(-Infinity)
+
+  const vcount = p.vcount
+  const relX = new Float32Array(vcount)
+  const relY = new Float32Array(vcount)
+  const relZ = new Float32Array(vcount)
+  const [cx0, cy0, cz0] = p.centre
+  for (let i = 0; i < vcount; i++) {
+    relX[i] = p.px[i] - cx0
+    relY[i] = p.py[i] - cy0
+    relZ[i] = p.pz[i] - cz0
+  }
+  const projX = new Float32Array(vcount)
+  const projY = new Float32Array(vcount)
+  const projZ = new Float32Array(vcount)
+
   const scale = resolution / (2 * p.frame)
-  for (let fy = 0; fy < SIDE; fy++) for (let fx = 0; fx < SIDE; fx++) {
-    const x = (fx + fy) / (SIDE - 1) - 1
-    const z = (fx - fy) / (SIDE - 1)
-    const dir = unit([x, 1 - Math.abs(x) - Math.abs(z), z])
-    const right = unit(cross(Math.abs(dir[1]) > 0.999 ? [0, 0, -1] : [0, 1, 0], dir))
-    const up = cross(dir, right)
-    const projected = points.map((v) => [resolution / 2 + dot(v, right) * scale, resolution / 2 + dot(v, up) * scale, dot(v, dir) / p.radius])
-    for (let i = 0; i < p.indices.length; i += 3) {
-      const a = projected[p.indices[i]], b = projected[p.indices[i + 1]], c = projected[p.indices[i + 2]]
-      const ax = b[0] - a[0], ay = b[1] - a[1], bx = c[0] - a[0], by = c[1] - a[1]
-      const area = ax * by - ay * bx
-      if (Math.abs(area) < 1e-8) continue
-      const left = Math.max(0, Math.floor(Math.min(a[0], b[0], c[0]))), right = Math.min(resolution - 1, Math.ceil(Math.max(a[0], b[0], c[0])))
-      const low = Math.max(0, Math.floor(Math.min(a[1], b[1], c[1]))), high = Math.min(resolution - 1, Math.ceil(Math.max(a[1], b[1], c[1])))
-      const vertex = p.indices[i]
-      const colour = paintColours[Math.round(p.bark[vertex] * 63)]
-      const paint = encodeTone(colour, 1)
-      const aUv = vertex * 2, bUv = p.indices[i + 1] * 2, cUv = p.indices[i + 2] * 2
-      const textured = spray && p.uvs?.[aUv] >= 0
-      const [nx, nz] = normal[vertex]
-      for (let j = low; j <= high; j++) for (let k = left; k <= right; k++) {
-        const dx = k + 0.5 - a[0], dy = j + 0.5 - a[1]
-        const u = (dx * by - dy * bx) / area, v = (ax * dy - ay * dx) / area
-        if (u < 0 || v < 0 || u + v > 1) continue
-        const h = a[2] + u * (b[2] - a[2]) + v * (c[2] - a[2])
-        const texel = (fy * resolution + j) * size + fx * resolution + k
-        if (h <= depth[texel]) continue
-        let shaded = paint
-        if (textured) {
-          const tx = p.uvs[aUv] + u * (p.uvs[bUv] - p.uvs[aUv]) + v * (p.uvs[cUv] - p.uvs[aUv])
-          const ty = p.uvs[aUv + 1] + u * (p.uvs[bUv + 1] - p.uvs[aUv + 1]) + v * (p.uvs[cUv + 1] - p.uvs[aUv + 1])
-          const from = (Math.floor(ty * spray.height) * spray.width + Math.floor(tx * spray.width)) * 4
-          const coverage = spray.data[from + 3] / 255
-          if (coverage < 0.45) continue
-          shaded = encodeTone(colour, 0.66 + 0.5 * spray.data[from] / (255 * coverage))
+  const invRad = 1 / p.radius
+  const halfRes = resolution * 0.5
+  const fr = p.foliage[0], fg = p.foliage[1], fb = p.foliage[2]
+  const wr = p.wood[0], wg = p.wood[1], wb = p.wood[2]
+  const uvs = p.uvs
+  const sprayW = spray?.width ?? 0
+  const sprayH = spray?.height ?? 0
+  const sprayData = spray?.data
+  const alphaCut = p.alphaCut
+  const idx = p.indices
+  const N = grid.N
+  const [gLoX, gLoY, gLoZ] = grid.lo
+  const gInvX = grid.invX, gInvY = grid.invY, gInvZ = grid.invZ
+  const gAo = grid.ao, gVa = grid.va, gVby = grid.vby
+
+  for (let fy = 0; fy < SIDE; fy++) {
+    for (let fx = 0; fx < SIDE; fx++) {
+      const ox = (fx + fy) / (SIDE - 1) - 1
+      const oz = (fx - fy) / (SIDE - 1)
+      const dir = unit([ox, 1 - Math.abs(ox) - Math.abs(oz), oz])
+      const right = unit(cross(Math.abs(dir[1]) > 0.999 ? [0, 0, -1] : [0, 1, 0], dir))
+      const up = cross(dir, right)
+      const rx = right[0], ry = right[1], rz = right[2]
+      const ux = up[0], uy = up[1], uz = up[2]
+      const dxv = dir[0], dyv = dir[1], dzv = dir[2]
+
+      for (let i = 0; i < vcount; i++) {
+        const vx = relX[i], vy = relY[i], vz = relZ[i]
+        projX[i] = halfRes + (vx * rx + vy * ry + vz * rz) * scale
+        projY[i] = halfRes + (vx * ux + vy * uy + vz * uz) * scale
+        projZ[i] = (vx * dxv + vy * dyv + vz * dzv) * invRad
+      }
+
+      const baseRow = fy * resolution
+      const baseCol = fx * resolution
+      for (let i = 0; i < idx.length; i += 3) {
+        const ia = idx[i], ib = idx[i + 1], ic = idx[i + 2]
+        const ax = projX[ia], ay = projY[ia], az = projZ[ia]
+        const bx = projX[ib], by = projY[ib], bz = projZ[ib]
+        const cx = projX[ic], cy = projY[ic], cz = projZ[ic]
+        const e1x = bx - ax, e1y = by - ay
+        const e2x = cx - ax, e2y = cy - ay
+        const area = e1x * e2y - e1y * e2x
+        if (Math.abs(area) < 1e-8) continue
+        const invArea = 1 / area
+        const left = Math.max(0, Math.floor(Math.min(ax, bx, cx)))
+        const rgt = Math.min(resolution - 1, Math.ceil(Math.max(ax, bx, cx)))
+        const low = Math.max(0, Math.floor(Math.min(ay, by, cy)))
+        const high = Math.min(resolution - 1, Math.ceil(Math.max(ay, by, cy)))
+
+        const aUv = ia * 2, bUv = ib * 2, cUv = ic * 2
+        const textured = Boolean(sprayData && uvs && uvs[aUv] >= 0)
+        const ba = p.bark[ia], bb = p.bark[ib], bc = p.bark[ic]
+        const nax = p.nx[ia], nay = p.ny[ia], naz = p.nz[ia]
+        const nbx = p.nx[ib], nby = p.ny[ib], nbz = p.nz[ib]
+        const ncx = p.nx[ic], ncy = p.ny[ic], ncz = p.nz[ic]
+        const pax = p.px[ia], pay = p.py[ia], paz = p.pz[ia]
+        const pbx = p.px[ib], pby = p.py[ib], pbz = p.pz[ib]
+        const pcx = p.px[ic], pcy = p.py[ic], pcz = p.pz[ic]
+
+        for (let j = low; j <= high; j++) {
+          const pyOffset = j + 0.5 - ay
+          const rowStart = (baseRow + j) * size + baseCol
+          for (let k = left; k <= rgt; k++) {
+            const pxOffset = k + 0.5 - ax
+            const u = (pxOffset * e2y - pyOffset * e2x) * invArea
+            const v = (e1x * pyOffset - e1y * pxOffset) * invArea
+            if (u < 0 || v < 0 || u + v > 1) continue
+            const h = az + u * (bz - az) + v * (cz - az)
+            const texel = rowStart + k
+            if (h <= depth[texel]) continue
+
+            let lightGain = 1
+            if (textured) {
+              const tx = uvs[aUv] + u * (uvs[bUv] - uvs[aUv]) + v * (uvs[cUv] - uvs[aUv])
+              const ty = uvs[aUv + 1] + u * (uvs[bUv + 1] - uvs[aUv + 1]) + v * (uvs[cUv + 1] - uvs[aUv + 1])
+              const sx = clamp(Math.floor(tx * sprayW), 0, sprayW - 1)
+              const sy = clamp(Math.floor(ty * sprayH), 0, sprayH - 1)
+              const from = (sy * sprayW + sx) * 4
+              const coverage = sprayData[from + 3] / 255
+              if (coverage < alphaCut) continue
+              lightGain = 0.66 + 0.5 * sprayData[from] / (255 * coverage)
+            }
+
+            depth[texel] = h
+            const w0 = 1 - u - v
+            const woody = w0 * ba + u * bb + v * bc
+            const cr = (fr * (1 - woody) + wr * woody) * lightGain
+            const cg = (fg * (1 - woody) + wg * woody) * lightGain
+            const cb = (fb * (1 - woody) + wb * woody) * lightGain
+
+            let ixn = w0 * nax + u * nbx + v * ncx
+            let iyn = w0 * nay + u * nby + v * ncy
+            let izn = w0 * naz + u * nbz + v * ncz
+            const nLen = Math.hypot(ixn, iyn, izn) || 1
+            ixn /= nLen
+            iyn /= nLen
+            izn /= nLen
+            // Double-sided foliage normals orient toward the view ray (matching desktop bake.rgen).
+            if (!p.solid && woody < 0.5 && (ixn * dxv + iyn * dyv + izn * dzv) < 0) {
+              ixn = -ixn
+              iyn = -iyn
+              izn = -izn
+            }
+
+            const wx = w0 * pax + u * pbx + v * pcx
+            const wy = w0 * pay + u * pby + v * pcy
+            const wz = w0 * paz + u * pbz + v * pcz
+            const gix = clamp(Math.floor((wx - gLoX) * gInvX + 0.5), 0, N - 1)
+            const giy = clamp(Math.floor((wy - gLoY) * gInvY + 0.5), 0, N - 1)
+            const giz = clamp(Math.floor((wz - gLoZ) * gInvZ + 0.5), 0, N - 1)
+            const gk = (giz * N + giy) * N + gix
+
+            const t3 = texel * 3
+            rgb[t3] = byte(Math.sqrt(Math.max(0, cr)))
+            rgb[t3 + 1] = byte(Math.sqrt(Math.max(0, cg)))
+            rgb[t3 + 2] = byte(Math.sqrt(Math.max(0, cb)))
+
+            const t2 = texel * 2
+            aoLeaf[t2] = byte(gAo[gk])
+            aoLeaf[t2 + 1] = p.solid ? 0 : byte(1 - woody)
+            visRB[t2] = byte(gVa[gk])
+            visRB[t2 + 1] = byte(gVby[gk])
+
+            nrm[t3] = Math.round(clamp(ixn, -1, 1) * 127)
+            nrm[t3 + 1] = Math.round(clamp(iyn, -1, 1) * 127)
+            nrm[t3 + 2] = Math.round(clamp(izn, -1, 1) * 127)
+            depthByte[texel] = byte((h + 1) * 0.5)
+            cov[texel] = 255
+          }
         }
-        depth[texel] = h
-        const at = texel * PIXEL
-        channel[at] = shaded[0]
-        channel[at + 1] = shaded[1]
-        channel[at + 2] = shaded[2]
-        channel[at + 3] = 245
-        channel[at + 4] = nx
-        channel[at + 5] = nz
-        channel[at + 6] = byte((h + 1) * 0.5)
-        channel[at + 7] = 255
       }
     }
   }
-  return resolution === RESOLUTION ? { size, channel } : downsample({ size, channel })
+  return downsample({ size, rgb, aoLeaf, visRB, nrm, depthByte, cov })
 }
 
-function downsample({ size, channel }) {
+function downsample(src) {
+  const { size, rgb, aoLeaf, visRB, nrm, depthByte, cov } = src
   const side = size / 2
-  const result = new Uint8Array(side ** 2 * PIXEL)
-  for (let y = 0; y < side; y++) for (let x = 0; x < side; x++) {
-    const a = (2 * y * size + 2 * x) * PIXEL
-    const b = a + PIXEL, c = a + size * PIXEL, d = c + PIXEL
-    const ca = channel[a + 7], cb = channel[b + 7], cc = channel[c + 7], cd = channel[d + 7]
-    const coverage = ca + cb + cc + cd
-    if (!coverage) continue
-    const at = (y * side + x) * PIXEL
-    for (let k = 0; k < 7; k++) {
-      result[at + k] = Math.round((channel[a + k] * ca + channel[b + k] * cb + channel[c + k] * cc + channel[d + k] * cd) / coverage)
+  const count = side * side
+  const oRgb = new Uint8Array(count * 3)
+  const oAoLeaf = new Uint8Array(count * 2)
+  const oVisRB = new Uint8Array(count * 2)
+  const oNrm = new Int8Array(count * 3)
+  const oDepth = new Uint8Array(count)
+  const oCov = new Uint8Array(count)
+
+  for (let y = 0; y < side; y++) {
+    const rowA = 2 * y * size
+    const rowB = rowA + size
+    const outRow = y * side
+    for (let x = 0; x < side; x++) {
+      const i0 = rowA + 2 * x
+      const i1 = i0 + 1
+      const i2 = rowB + 2 * x
+      const i3 = i2 + 1
+      const c0 = cov[i0], c1 = cov[i1], c2 = cov[i2], c3 = cov[i3]
+      const w = c0 + c1 + c2 + c3
+      if (!w) continue
+      const out = outRow + x
+      const invW = 1 / w
+      const o3 = out * 3
+      const a0 = i0 * 3, a1 = i1 * 3, a2 = i2 * 3, a3 = i3 * 3
+      oRgb[o3] = Math.round((rgb[a0] * c0 + rgb[a1] * c1 + rgb[a2] * c2 + rgb[a3] * c3) * invW)
+      oRgb[o3 + 1] = Math.round((rgb[a0 + 1] * c0 + rgb[a1 + 1] * c1 + rgb[a2 + 1] * c2 + rgb[a3 + 1] * c3) * invW)
+      oRgb[o3 + 2] = Math.round((rgb[a0 + 2] * c0 + rgb[a1 + 2] * c1 + rgb[a2 + 2] * c2 + rgb[a3 + 2] * c3) * invW)
+      // Average 3D normal vectors directly so |mean n| preserves true normal spread across mips.
+      oNrm[o3] = Math.round((nrm[a0] * c0 + nrm[a1] * c1 + nrm[a2] * c2 + nrm[a3] * c3) * invW)
+      oNrm[o3 + 1] = Math.round((nrm[a0 + 1] * c0 + nrm[a1 + 1] * c1 + nrm[a2 + 1] * c2 + nrm[a3 + 1] * c3) * invW)
+      oNrm[o3 + 2] = Math.round((nrm[a0 + 2] * c0 + nrm[a1 + 2] * c1 + nrm[a2 + 2] * c2 + nrm[a3 + 2] * c3) * invW)
+
+      const o2 = out * 2
+      const b0 = i0 * 2, b1 = i1 * 2, b2 = i2 * 2, b3 = i3 * 2
+      oAoLeaf[o2] = Math.round((aoLeaf[b0] * c0 + aoLeaf[b1] * c1 + aoLeaf[b2] * c2 + aoLeaf[b3] * c3) * invW)
+      oAoLeaf[o2 + 1] = Math.round((aoLeaf[b0 + 1] * c0 + aoLeaf[b1 + 1] * c1 + aoLeaf[b2 + 1] * c2 + aoLeaf[b3 + 1] * c3) * invW)
+      oVisRB[o2] = Math.round((visRB[b0] * c0 + visRB[b1] * c1 + visRB[b2] * c2 + visRB[b3] * c3) * invW)
+      oVisRB[o2 + 1] = Math.round((visRB[b0 + 1] * c0 + visRB[b1 + 1] * c1 + visRB[b2 + 1] * c2 + visRB[b3 + 1] * c3) * invW)
+
+      oDepth[out] = Math.round((depthByte[i0] * c0 + depthByte[i1] * c1 + depthByte[i2] * c2 + depthByte[i3] * c3) * invW)
+      oCov[out] = Math.round(w * 0.25)
     }
-    result[at + 7] = Math.round(coverage / 4)
   }
-  return { size: side, channel: result }
+  return { size: side, rgb: oRgb, aoLeaf: oAoLeaf, visRB: oVisRB, nrm: oNrm, depthByte: oDepth, cov: oCov }
 }
 
 function bc4(out, offset, values) {
-  const low = Math.min(...values), high = Math.max(...values)
+  let low = 255, high = 0
+  for (let i = 0; i < 16; i++) {
+    const v = values[i]
+    if (v < low) low = v
+    if (v > high) high = v
+  }
   out[offset] = high
   out[offset + 1] = low
   if (high === low) return
-  const palette = [high, low, ...Array.from({ length: 6 }, (_, i) => ((6 - i) * high + (i + 1) * low) / 7)]
+  const p0 = high, p1 = low
+  const p2 = (6 * high + low) / 7
+  const p3 = (5 * high + 2 * low) / 7
+  const p4 = (4 * high + 3 * low) / 7
+  const p5 = (3 * high + 4 * low) / 7
+  const p6 = (2 * high + 5 * low) / 7
+  const p7 = (high + 6 * low) / 7
+  const palette = [p0, p1, p2, p3, p4, p5, p6, p7]
   let word = 0
   for (let i = 0; i < 16; i++) {
+    const v = values[i]
     let nearest = 0
-    for (let k = 1; k < palette.length; k++) {
-      if (Math.abs(values[i] - palette[k]) < Math.abs(values[i] - palette[nearest])) nearest = k
+    let best = Math.abs(v - p0)
+    for (let k = 1; k < 8; k++) {
+      const d = Math.abs(v - palette[k])
+      if (d < best) { best = d; nearest = k }
     }
-    word |= nearest << ((i % 8) * 3)
+    word |= nearest << ((i & 7) * 3)
     if (i === 7 || i === 15) {
       out.writeUIntLE(word, offset + (i === 7 ? 2 : 5), 3)
       word = 0
@@ -200,56 +490,160 @@ function bc4(out, offset, values) {
   }
 }
 
-const rgb565 = ([r, g, b]) => (Math.round(r * 31 / 255) << 11) | (Math.round(g * 63 / 255) << 5) | Math.round(b * 31 / 255)
+const rgb565 = (r, g, b) => (Math.round(r * 31 / 255) << 11) | (Math.round(g * 63 / 255) << 5) | Math.round(b * 31 / 255)
 const from565 = (value) => [(value >> 11) * 255 / 31, ((value >> 5) & 63) * 255 / 63, (value & 31) * 255 / 31]
-function bc1(out, offset, channel, indices) {
-  const pixelColour = (i) => [channel[i], channel[i + 1], channel[i + 2]]
-  const usable = indices.filter((i) => channel[i + 7])
-  if (!usable.length) return
-  const score = (i) => channel[i + 1] * 1.4 - channel[i]
-  const ends = usable.reduce(([a, b], p) => [score(p) < score(a) ? p : a, score(p) > score(b) ? p : b], [usable[0], usable[0]])
-  const [hi, lo] = ends.map((i) => rgb565(pixelColour(i))).sort((a, b) => b - a)
+
+// General BC1 encoder over 16 [r, g, b] entries and an occupancy mask; chooses endpoints along
+// the channel with widest spread so both albedo and multi-channel visibility blocks stay accurate.
+function bc1Block(out, offset, blockRgb, occupiedMask) {
+  let first = -1
+  let minR = 255, maxR = 0, minG = 255, maxG = 0, minB = 255, maxB = 0
+  for (let i = 0; i < 16; i++) {
+    if (!occupiedMask[i]) continue
+    if (first < 0) first = i
+    const r = blockRgb[i * 3], g = blockRgb[i * 3 + 1], b = blockRgb[i * 3 + 2]
+    if (r < minR) minR = r; if (r > maxR) maxR = r
+    if (g < minG) minG = g; if (g > maxG) maxG = g
+    if (b < minB) minB = b; if (b > maxB) maxB = b
+  }
+  if (first < 0) return
+  const spanR = maxR - minR, spanG = maxG - minG, spanB = maxB - minB
+  const axis = spanG >= spanR && spanG >= spanB ? 1 : (spanR >= spanB ? 0 : 2)
+  let loIdx = first, hiIdx = first
+  let loScore = Infinity, hiScore = -Infinity
+  for (let i = 0; i < 16; i++) {
+    if (!occupiedMask[i]) continue
+    const s = blockRgb[i * 3 + axis] * 2 + (blockRgb[i * 3] + blockRgb[i * 3 + 1] + blockRgb[i * 3 + 2]) * 0.25
+    if (s < loScore) { loScore = s; loIdx = i }
+    if (s > hiScore) { hiScore = s; hiIdx = i }
+  }
+  let hi = rgb565(blockRgb[hiIdx * 3], blockRgb[hiIdx * 3 + 1], blockRgb[hiIdx * 3 + 2])
+  let lo = rgb565(blockRgb[loIdx * 3], blockRgb[loIdx * 3 + 1], blockRgb[loIdx * 3 + 2])
+  if (hi < lo) { const t = hi; hi = lo; lo = t }
   out.writeUInt16LE(hi, offset)
   out.writeUInt16LE(lo, offset + 2)
   if (hi === lo) return
   const a = from565(hi), b = from565(lo)
-  const colours = [a, b, a.map((v, k) => (2 * v + b[k]) / 3), b.map((v, k) => (2 * v + a[k]) / 3)]
+  const colours = [
+    a,
+    b,
+    [(2 * a[0] + b[0]) / 3, (2 * a[1] + b[1]) / 3, (2 * a[2] + b[2]) / 3],
+    [(2 * b[0] + a[0]) / 3, (2 * b[1] + a[1]) / 3, (2 * b[2] + a[2]) / 3],
+  ]
   let word = 0
-  for (let i = 0; i < indices.length; i++) {
-    // Fill unused colour from an occupied endpoint so filtering does not add black rims.
-    const value = channel[indices[i] + 7] ? pixelColour(indices[i]) : a
-    const distance = (c) => (c[0] - value[0]) ** 2 + (c[1] - value[1]) ** 2 + (c[2] - value[2]) ** 2
+  for (let i = 0; i < 16; i++) {
+    // Fill unused texels from an occupied endpoint so filtering does not add dark rims.
+    const r = occupiedMask[i] ? blockRgb[i * 3] : a[0]
+    const g = occupiedMask[i] ? blockRgb[i * 3 + 1] : a[1]
+    const bl = occupiedMask[i] ? blockRgb[i * 3 + 2] : a[2]
     let nearest = 0
-    for (let k = 1; k < colours.length; k++) if (distance(colours[k]) < distance(colours[nearest])) nearest = k
+    let best = Infinity
+    for (let k = 0; k < 4; k++) {
+      const dr = colours[k][0] - r, dg = colours[k][1] - g, db = colours[k][2] - bl
+      const d = dr * dr + dg * dg + db * db
+      if (d < best) { best = d; nearest = k }
+    }
     word |= nearest << (2 * i)
   }
   out.writeUInt32LE(word >>> 0, offset + 4)
 }
 
-function blocks(image, { size, channel }) {
+function blocks(image, level) {
+  const { size, rgb, aoLeaf, visRB, nrm, depthByte, cov } = level
   // All levels are multiples of one four-texel block, so BC bytes equal pixel count.
-  const result = Buffer.alloc(size ** 2)
+  const result = Buffer.alloc(size * size)
   let offset = 0
-  const indices = new Array(16)
-  const take = (k, fill = 0) => indices.map((i) => channel[i + 7] ? channel[i + k] : fill)
-  for (let y = 0; y < size; y += 4) for (let x = 0; x < size; x += 4) {
-    for (let i = 0; i < 16; i++) indices[i] = ((y + (i >> 2)) * size + x + (i % 4)) * PIXEL
-    if (image === 0) {
-      bc4(result, offset, take(3, 245))
-      bc1(result, offset + 8, channel, indices)
-    } else if (image === 3) {
-      result[offset] = 255
-      // Neutral sky visibility and a slightly diffuse average foliage normal.
-      result.writeUInt16LE((29 << 11) | (49 << 5) | 16, offset + 8)
-    } else if (image === 1) {
-      bc4(result, offset, take(4, 128))
-      bc4(result, offset + 8, take(5, 128))
-    } else {
-      const occupied = indices.find((index) => channel[index + 7])
-      bc4(result, offset, take(6, occupied === undefined ? 128 : channel[occupied + 6]))
-      bc4(result, offset + 8, indices.map((i) => channel[i + 7]))
+  const idx = new Int32Array(16)
+  const occ = new Uint8Array(16)
+  const valsA = new Uint8Array(16)
+  const valsB = new Uint8Array(16)
+  const blockRgb = new Uint8Array(48)
+
+  for (let y = 0; y < size; y += 4) {
+    for (let x = 0; x < size; x += 4) {
+      let firstOcc = -1
+      for (let i = 0; i < 16; i++) {
+        const ti = (y + (i >> 2)) * size + x + (i & 3)
+        idx[i] = ti
+        const has = cov[ti] > 0 ? 1 : 0
+        occ[i] = has
+        if (has && firstOcc < 0) firstOcc = i
+      }
+      if (image === 0) {
+        // Image 0 (BC3): RGB = sqrt(albedo), A = voxel AO
+        const fillAo = firstOcc >= 0 ? aoLeaf[idx[firstOcc] * 2] : 220
+        for (let i = 0; i < 16; i++) {
+          const ti = idx[i]
+          valsA[i] = occ[i] ? aoLeaf[ti * 2] : fillAo
+          blockRgb[i * 3] = rgb[ti * 3]
+          blockRgb[i * 3 + 1] = rgb[ti * 3 + 1]
+          blockRgb[i * 3 + 2] = rgb[ti * 3 + 2]
+        }
+        bc4(result, offset, valsA)
+        bc1Block(result, offset + 8, blockRgb, occ)
+      } else if (image === 1) {
+        // Image 1 (BC5): RG = octahedral encoded mean normal
+        let fillU = 128, fillV = 128
+        if (firstOcc >= 0) {
+          const ti = idx[firstOcc] * 3
+          const [u, v] = octahedral(nrm[ti], nrm[ti + 1], nrm[ti + 2])
+          fillU = u
+          fillV = v
+        }
+        for (let i = 0; i < 16; i++) {
+          if (occ[i]) {
+            const ti = idx[i] * 3
+            const [u, v] = octahedral(nrm[ti], nrm[ti + 1], nrm[ti + 2])
+            valsA[i] = u
+            valsB[i] = v
+          } else {
+            valsA[i] = fillU
+            valsB[i] = fillV
+          }
+        }
+        bc4(result, offset, valsA)
+        bc4(result, offset + 8, valsB)
+      } else if (image === 2) {
+        // Image 2 (BC5): R = depth, G = coverage
+        const fillDepth = firstOcc >= 0 ? depthByte[idx[firstOcc]] : 128
+        for (let i = 0; i < 16; i++) {
+          const ti = idx[i]
+          valsA[i] = occ[i] ? depthByte[ti] : fillDepth
+          valsB[i] = cov[ti]
+        }
+        bc4(result, offset, valsA)
+        bc4(result, offset + 8, valsB)
+      } else {
+        // Image 3 (BC3, half resolution):
+        //   R = upper-hemisphere sky visibility `va`
+        //   G = normal spread `|mean n|` (clamped to [0.25, 1.0])
+        //   B = vertical visibility slope `b.y / 3 + 0.5`
+        //   A = per-texel leaf share `1 - bark` (desktop 69ceae4 / 4033e56)
+        if (firstOcc < 0) {
+          result[offset] = 0
+          result.writeUInt16LE((26 << 11) | (49 << 5) | 16, offset + 8)
+        } else {
+          const fillLeaf = aoLeaf[idx[firstOcc] * 2 + 1]
+          for (let i = 0; i < 16; i++) {
+            const ti = idx[i]
+            valsA[i] = occ[i] ? aoLeaf[ti * 2 + 1] : fillLeaf
+            if (occ[i]) {
+              const spread = clamp(Math.hypot(nrm[ti * 3], nrm[ti * 3 + 1], nrm[ti * 3 + 2]) / 127, 0.25, 1)
+              blockRgb[i * 3] = visRB[ti * 2]
+              blockRgb[i * 3 + 1] = byte(spread)
+              blockRgb[i * 3 + 2] = visRB[ti * 2 + 1]
+            } else {
+              blockRgb[i * 3] = 220
+              blockRgb[i * 3 + 1] = 200
+              blockRgb[i * 3 + 2] = 128
+            }
+          }
+          bc4(result, offset, valsA)
+          bc1Block(result, offset + 8, blockRgb, occ)
+        }
+      }
+      offset += 16
     }
-    offset += 16
   }
   return result
 }
@@ -263,7 +657,7 @@ function atlas(p, spray) {
     if (i + 1 < LEVELS) level = downsample(level)
   }
   const header = make('SIAT', 32 + records.length * 32)
-  uints(header, 8, [SIDE, RESOLUTION, RESOLUTION, LEVELS, records.length])
+  uints(header, 8, [SIDE, p.resolution, p.resolution, LEVELS, records.length])
   let at = header.length
   for (const [i, part] of records.entries()) {
     const o = 32 + i * 32
@@ -276,8 +670,8 @@ function atlas(p, spray) {
 }
 
 export async function bakePack({ models, spray }, directory, version) {
-  if (models.length < 1 || models.length > 16 || new Set(models.map(({ id }) => id)).size !== models.length) {
-    throw new Error('The tree pack must have 1–16 unique models.')
+  if (models.length < 1 || models.length > MAX_MODELS || new Set(models.map(({ id }) => id)).size !== models.length) {
+    throw new Error(`The tree pack must have 1–${MAX_MODELS} unique models.`)
   }
   await mkdir(directory, { recursive: true })
   const plants = models.map(shape)
@@ -301,7 +695,7 @@ export async function bakePack({ models, spray }, directory, version) {
   }
   await writeFile(join(directory, 'manifest.json'), JSON.stringify({
     version,
-    variants: plants.map(({ id, height, width }) => ({ id, height, width })),
+    variants: plants.map(({ id, kind, height, width, cull, lodScale }) => ({ id, kind, height, width, cull, lodScale })),
     files,
   }) + '\n')
 }

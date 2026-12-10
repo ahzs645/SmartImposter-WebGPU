@@ -1,10 +1,14 @@
 // Scene v1 is in local east/north/absolute elevation. SmartImposter is east/up/south.
 // Compile the renderer's binary inputs without retaining duplicate arrays or changing the source scene.
 const FIELDS = ['x', 'y', 'z', 'species', 'height', 'crownWidth', 'tone']
+const DEBRIS_FIELDS = ['x', 'y', 'z', 'footprint']
+const TREATED_FIELDS = ['x', 'y', 'z', 'kind', 'length', 'diameter', 'heading']
 const MAX_COARSE_GRID = 240
 const CORRIDOR_METRES = 480
 const MAX_CORRIDOR_CELLS = 96_000
 const MAX_STEMS = 500_000
+const MAX_GROUND_PLANTS = 45_000
+const GROUND_RADIUS_METRES = 360
 const WATER_BANK_METRES = 0.5
 const WATER_INTERIOR_METRES = 64
 const WATER_INTERIOR_ADJUST_METRES = 4
@@ -220,10 +224,15 @@ function maskIndex(mask, x, y) {
     + clamp(Math.floor((0.5 + x / (2 * mask.half)) * mask.size), 0, mask.size - 1)) * 4
 }
 
-function speciesDrawing(byName, species, form) {
+function speciesDrawing(byName, species, form, selector = 0) {
   if (form === 2 && byName.has('shrub')) return byName.get('shrub')
   if (form === 1 && byName.has(species + 'Young')) return byName.get(species + 'Young')
+  if (form === 0 && (selector & 1) === 1 && byName.has(species + '_v1')) return byName.get(species + '_v1')
   return byName.get(species) ?? byName.get('spruce')
+}
+
+function isUprightTree(stem) {
+  return !stem.tilted && (stem.variant.kind ?? 0) === 0
 }
 
 function treeYaw(east, north, origin) {
@@ -232,7 +241,49 @@ function treeYaw(east, north, origin) {
   return random(lng, lat, 0x51ed) * 2 * Math.PI
 }
 
-function treesOf(table, byName, origin, terrain) {
+// Compute SmartImposter's `Tilted` up-axis `(up_x, up_z)` for a lying stem pointed along
+// `headingDegrees` clockwise from north. SmartImposter's `arc(+y -> n)` has `n.y >= 0`, so
+// uphill stems track terrain slope and flat/downhill stems lie gently along the ground.
+function lyingTilt(headingDegrees, terrain, x, y, length) {
+  const rad = ((headingDegrees ?? 0) * Math.PI) / 180
+  let dx = Math.sin(rad)
+  let dy = Math.cos(rad) // north in PGMaps
+  const z0 = terrain.coverage(x, y)
+  const z1 = terrain.coverage(x + dx * Math.min(length, 10), y + dy * Math.min(length, 10))
+  let horiz = 0.996
+  if (finite(z0) && finite(z1) && length > 0.5) {
+    const slope = (z1 - z0) / Math.min(length, 10)
+    if (slope > 0.04) {
+      horiz = clamp(1 / Math.hypot(1, Math.min(slope, 0.75)), 0.72, 0.996)
+    } else if (slope < -0.04) {
+      // Lay from the lower slope end or keep near horizontal when heading downhill.
+      horiz = 0.998
+    }
+  }
+  return { upX: dx * horiz, upZ: -dy * horiz }
+}
+
+// Convert stems standing inside a recent wildfire burn (`cover === 7`) into thinned/broken
+// charred snags matching the burn age curve. Returns null if the stem already fell.
+function applyBurnState(stem, mask, byName) {
+  const burntSnag = byName.get('burntSnag')
+  if (!burntSnag) return stem
+  const k = maskIndex(mask, stem.x, stem.y)
+  if (mask.data[k + 1] !== 7) return stem
+  const ageYears = (mask.data[k + 2] / 255) * 20
+  const keep = Math.max(0.18, Math.exp(-ageYears * 0.085))
+  const ix = Math.round(stem.x), iy = Math.round(stem.y)
+  if (random(ix, iy, 0x9b17) > keep) return null
+  const snap = 0.52 + 0.42 * Math.exp(-ageYears * 0.045) * (0.72 + 0.28 * random(ix, iy, 0x3c51))
+  return {
+    ...stem,
+    variant: burntSnag,
+    height: Math.max(2.5, stem.height * snap),
+    width: Math.max(1.2, stem.width * 0.42),
+  }
+}
+
+function treesOf(table, byName, origin, terrain, mask) {
   const { fields, species } = table
   const data = numbers(table.data)
   if (!Array.isArray(fields) || FIELDS.some((name, i) => fields[i] !== name) || data.length % fields.length !== 0) {
@@ -242,11 +293,83 @@ function treesOf(table, byName, origin, terrain) {
   const stems = []
   for (let o = 0; o < data.length; o += fields.length) {
     const [x, y, z, speciesId, height, width, tone] = [data[o], data[o + 1], data[o + 2], data[o + 3], data[o + 4], data[o + 5], data[o + 6]]
-    const variant = speciesDrawing(byName, species[speciesId], formIndex < 0 ? 0 : data[o + formIndex])
+    const selector = hash(Math.round(x), Math.round(y), 0x71a3)
+    const variant = speciesDrawing(byName, species[speciesId], formIndex < 0 ? 0 : data[o + formIndex], selector)
     if (!variant || ![x, y, z, height, width].every(finite) || height <= 0 || width <= 0) continue
     const ground = terrain.coverage(x, y)
     // Keep the supplied elevation where the receiving DEM has no post.
-    stems.push({ x, y, z: finite(ground) ? ground : z, height, width, tone, variant, yaw: treeYaw(x, y, origin) })
+    const stem = { x, y, z: finite(ground) ? ground : z, height, width, tone, variant, yaw: treeYaw(x, y, origin) }
+    const resolved = mask ? applyBurnState(stem, mask, byName) : stem
+    if (resolved) stems.push(resolved)
+  }
+  return stems
+}
+
+function debrisOf(table, byName, origin, terrain) {
+  const variant = byName.get('debris')
+  if (!table || !variant) return []
+  const { fields } = table
+  const data = numbers(table.data)
+  if (!Array.isArray(fields) || DEBRIS_FIELDS.some((name, i) => fields[i] !== name) || data.length % fields.length !== 0) {
+    return []
+  }
+  const stems = []
+  for (let o = 0; o < data.length; o += fields.length) {
+    const x = data[o], y = data[o + 1], z = data[o + 2], footprint = data[o + 3]
+    if (![x, y, z, footprint].every(finite) || footprint <= 0) continue
+    const ground = terrain.coverage(x, y)
+    stems.push({
+      x, y, z: finite(ground) ? ground : z,
+      height: 1.0,
+      width: footprint,
+      tone: 0.5,
+      variant,
+      yaw: treeYaw(x, y, origin),
+    })
+  }
+  return stems
+}
+
+function treatedOf(table, byName, origin, terrain) {
+  if (!table) return []
+  const { fields, kinds } = table
+  const data = numbers(table.data)
+  if (!Array.isArray(fields) || !Array.isArray(kinds)
+    || TREATED_FIELDS.some((name, i) => fields[i] !== name) || data.length % fields.length !== 0) {
+    return []
+  }
+  const stems = []
+  for (let o = 0; o < data.length; o += fields.length) {
+    const x = data[o], y = data[o + 1], z = data[o + 2]
+    const kindName = kinds[data[o + 3]]
+    const length = data[o + 4], diameter = data[o + 5], heading = data[o + 6]
+    const variant = byName.get(kindName)
+    if (!variant || ![x, y, z, length, diameter].every(finite) || length <= 0 || diameter <= 0) continue
+    const ground = terrain.coverage(x, y)
+    const baseZ = finite(ground) ? ground : z
+    if (kindName === 'log' || kindName === 'felled') {
+      const { upX, upZ } = lyingTilt(heading, terrain, x, y, length)
+      stems.push({
+        x, y, z: baseZ + Math.min(diameter * 0.4, 0.5),
+        height: length,
+        width: kindName === 'felled' ? Math.max(diameter * 4.5, length * 0.28) : Math.max(diameter, 0.2),
+        tone: 0.5,
+        variant,
+        yaw: treeYaw(x, y, origin),
+        tilted: true,
+        upX,
+        upZ,
+      })
+    } else {
+      stems.push({
+        x, y, z: baseZ,
+        height: length,
+        width: kindName === 'snag' ? Math.max(diameter * 2.5, length * 0.14) : diameter,
+        tone: 0.5,
+        variant,
+        yaw: treeYaw(x, y, origin),
+      })
+    }
   }
   return stems
 }
@@ -307,11 +430,14 @@ function coarseForest(scene, grids, terrain, mask, byName) {
         const component = record?.species.find(({ share }) => (seed -= share) <= 0)
         const species = component?.species ?? (random(col, row, 1319) < 0.65 ? 'spruce' : 'pine')
         const height = (component?.heightMeters ?? record?.heightMeters ?? 17) * (0.85 + 0.3 * random(col, row, 554))
-        const variant = speciesDrawing(byName, species, height < 7 ? 1 : 0)
+        const selector = hash(col, row, 0x71a3)
+        const variant = speciesDrawing(byName, species, height < 7 ? 1 : 0, selector)
         if (!variant || height <= 0) continue
         const ratio = scene.species?.[species]?.crownRatio ?? 0.35
         const width = height * ratio
-        trees.push({ x, y, z, height, width, variant, yaw: treeYaw(x, y, scene.origin), tone: seed, tile })
+        const stem = { x, y, z, height, width, variant, yaw: treeYaw(x, y, scene.origin), tone: seed, tile }
+        const resolved = applyBurnState(stem, mask, byName)
+        if (resolved) trees.push(resolved)
       }
     }
   }
@@ -324,6 +450,144 @@ function coarseForest(scene, grids, terrain, mask, byName) {
   return trees
 }
 
+// Deterministic BC understory, cutblock regeneration, wetland sedge and boulder scatter driven
+// by VRI ground cover (`mask`), cutblock age, and wildfire age. Only places models present in
+// the baked pack (`byName`) and stays bounded to the near corridor / viewing radius.
+function groundLayer(scene, terrain, mask, byName) {
+  const hasGroundModels = ['salal', 'huckleberry', 'devilsClub', 'swordFern', 'brackenFern',
+    'fireweed', 'sedgeGrass', 'coniferSeedling', 'boulder'].some((id) => byName.has(id))
+  if (!hasGroundModels) return []
+
+  const { half } = terrain
+  const reach = Math.min(half, GROUND_RADIUS_METRES)
+  const xOrigin = scene.origin.lng * METRES_PER_DEGREE * Math.cos(scene.origin.lat * Math.PI / 180)
+  const yOrigin = scene.origin.lat * METRES_PER_DEGREE
+  const route = scene.liveTreeTiles?.route ?? []
+  const boxes = []
+  if (route.length >= 2) {
+    const spacing = scene.liveTreeTiles?.size ?? 256
+    for (const [col, row] of routeTiles(route, spacing, half).values()) {
+      boxes.push([
+        Math.max(-half, col * spacing), Math.max(-half, row * spacing),
+        Math.min(half, (col + 1) * spacing), Math.min(half, (row + 1) * spacing),
+      ])
+    }
+  } else {
+    boxes.push([-reach, -reach, reach, reach])
+  }
+
+  const stride = 7
+  const plants = []
+  const pick = (...ids) => {
+    const found = ids.map((id) => byName.get(id)).filter(Boolean)
+    return found
+  }
+  const shrubPool = pick('salal', 'huckleberry', 'shrub')
+  const herbPool = pick('sedgeGrass', 'brackenFern')
+  const forestFloor = pick('swordFern', 'salal', 'huckleberry', 'devilsClub')
+  const fireweed = byName.get('fireweed')
+  const seedling = byName.get('coniferSeedling')
+  const bracken = byName.get('brackenFern')
+  const boulder = byName.get('boulder')
+  const shrub = byName.get('shrub') ?? byName.get('huckleberry')
+
+  for (const [west, south, east, north] of boxes) {
+    const startX = Math.floor((xOrigin + west) / stride)
+    const startY = Math.floor((yOrigin + south) / stride)
+    for (let row = startY; row * stride - yOrigin < north; row++) {
+      for (let col = startX; col * stride - xOrigin < east; col++) {
+        if (plants.length >= MAX_GROUND_PLANTS) return plants
+        const x = (col + 0.12 + 0.76 * random(col, row, 0x2411)) * stride - xOrigin
+        const y = (row + 0.12 + 0.76 * random(col, row, 0x6239)) * stride - yOrigin
+        if (x < west || x >= east || y < south || y >= north) continue
+        if (!route.length && Math.hypot(x, y) > reach) continue
+        const k = maskIndex(mask, x, y)
+        const closure = mask.data[k] / 255
+        const cover = mask.data[k + 1]
+        const ageYears = (mask.data[k + 2] / 255) * 20
+        if (cover === 5 || cover === 8) continue
+        const z = terrain.coverage(x, y)
+        if (!finite(z)) continue
+        const roll = random(col, row, 0x4a7b)
+        const sizeJitter = 0.75 + 0.5 * random(col, row, 0x81d3)
+        let variant = null
+        let height = 1
+        let width = 1
+
+        if (cover === 2 && shrubPool.length && roll < 0.65) {
+          // VRI shrubland: salal / huckleberry / alder-willow clumps.
+          variant = shrubPool[hash(col, row, 0x11) % shrubPool.length]
+          height = variant.height * sizeJitter
+          width = variant.width * sizeJitter
+        } else if (cover === 3 && herbPool.length && roll < 0.72) {
+          // VRI herb / meadow / wetland: sedge grass swards and bracken fern.
+          variant = herbPool[hash(col, row, 0x22) % herbPool.length]
+          height = variant.height * sizeJitter
+          width = variant.width * (0.85 + 0.35 * sizeJitter)
+        } else if (cover === 4 && boulder && roll < 0.24) {
+          // VRI rock / bluff / talus: mossy granite boulder clusters.
+          variant = boulder
+          const scale = 0.7 + 0.9 * random(col, row, 0x33)
+          height = variant.height * scale
+          width = variant.width * scale
+        } else if (cover === 6) {
+          // Cutblock opening: age-dependent fireweed, planted seedlings, bracken and regenerating shrubs.
+          if (ageYears >= 1 && ageYears <= 7 && fireweed && roll < 0.44) {
+            variant = fireweed
+            height = variant.height * (0.75 + 0.45 * random(col, row, 0x44))
+            width = variant.width * sizeJitter
+          } else if (ageYears >= 2 && ageYears <= 12 && seedling && roll < 0.72) {
+            variant = seedling
+            const growth = clamp((ageYears - 1) / 10, 0.25, 1.55)
+            height = variant.height * growth * (0.8 + 0.4 * random(col, row, 0x55))
+            width = variant.width * growth * (0.8 + 0.4 * random(col, row, 0x66))
+          } else if (ageYears >= 4 && shrub && roll < 0.85) {
+            variant = shrub
+            height = variant.height * (0.55 + 0.45 * clamp(ageYears / 15, 0, 1))
+            width = variant.width * (0.65 + 0.35 * clamp(ageYears / 15, 0, 1))
+          } else if (bracken && roll < 0.92) {
+            variant = bracken
+            height = variant.height * sizeJitter
+            width = variant.width * sizeJitter
+          }
+        } else if (cover === 7) {
+          // Wildfire burn: post-fire fireweed, regenerating shrubs and conifer seedlings.
+          if (ageYears >= 1 && ageYears <= 6 && fireweed && roll < 0.38) {
+            variant = fireweed
+            height = variant.height * sizeJitter
+            width = variant.width * sizeJitter
+          } else if (ageYears >= 3 && ageYears <= 15 && seedling && roll < 0.58) {
+            variant = seedling
+            const growth = clamp((ageYears - 2) / 12, 0.25, 1.35)
+            height = variant.height * growth
+            width = variant.width * growth
+          } else if (ageYears >= 3 && shrub && roll < 0.72) {
+            variant = shrub
+            height = variant.height * (0.5 + 0.4 * clamp(ageYears / 15, 0, 1))
+            width = variant.width * (0.6 + 0.35 * clamp(ageYears / 15, 0, 1))
+          }
+        } else if ((cover === 0 || cover === 1) && forestFloor.length && closure < 0.88 && roll < 0.22) {
+          // Understory ferns, salal, huckleberry and devil's club under open/moderate canopy.
+          if (Math.hypot(x, y) <= 220 || route.length > 0) {
+            variant = forestFloor[hash(col, row, 0x77) % forestFloor.length]
+            height = variant.height * sizeJitter
+            width = variant.width * sizeJitter
+          }
+        }
+
+        if (!variant || height <= 0 || width <= 0) continue
+        plants.push({
+          x, y, z, height, width,
+          tone: random(col, row, 0x99),
+          variant,
+          yaw: treeYaw(x, y, scene.origin),
+        })
+      }
+    }
+  }
+  return plants
+}
+
 export function prepareScene(scene, variants) {
   if (scene?.format !== 'pgmaps-forest-scene' || scene.version !== 1 || !scene.origin || !scene.terrain || !scene.trees) {
     throw new Error('Select a PGMaps forest scene (version 1).')
@@ -332,31 +596,57 @@ export function prepareScene(scene, variants) {
   const terrain = terrainOf(scene, grids)
   const mask = maskOf(scene, grids, terrain.half)
   const byName = new Map(variants.map((variant, index) => [variant.id, { ...variant, index }]))
-  const detailed = treesOf(scene.trees, byName, scene.origin, terrain)
+  const detailed = treesOf(scene.trees, byName, scene.origin, terrain, mask)
   const coarse = coarseForest(scene, grids, terrain, mask, byName)
+  const props = [
+    ...debrisOf(scene.debris, byName, scene.origin, terrain),
+    ...treatedOf(scene.treated, byName, scene.origin, terrain),
+    ...groundLayer(scene, terrain, mask, byName),
+  ]
   return {
-    scene, terrain, detailed, coarse, mask,
+    scene, terrain, detailed, coarse, props, mask,
     tileTrees(data, fields, species) {
-      return treesOf({ data, fields, species }, byName, scene.origin, terrain)
+      return treesOf({ data, fields, species }, byName, scene.origin, terrain, mask)
     },
   }
 }
 
 export function encodeForest(prepared, tiles = new Map()) {
-  const { mask, terrain, coarse, detailed } = prepared
-  const trees = detailed.concat(coarse.filter((stem) => !tiles.has(stem.tile)))
-  for (const stems of tiles.values()) for (const stem of stems) trees.push(stem)
-  if (trees.length > MAX_STEMS) throw new RangeError('This preview exceeds the 500,000-stem worker budget.')
-  const count = trees.length
-  const { bytes, view } = block('SISC', 48 + count * 28 + mask.data.length, 2)
-  view.setUint32(8, count, true)
-  view.setUint32(12, count, true)
+  const { mask, terrain, coarse, detailed, props = [] } = prepared
+  const all = detailed.concat(coarse.filter((stem) => !tiles.has(stem.tile)))
+  for (const stems of tiles.values()) for (const stem of stems) all.push(stem)
+  for (const stem of props) all.push(stem)
+  if (all.length > MAX_STEMS) throw new RangeError('This preview exceeds the 500,000-stem worker budget.')
+
+  // SISC v2 orders: upright kind=0 trees first (`0..trees`), then upright non-trees (`trees..upright`),
+  // then tilted/lying stems (`upright..upright+tilted`), followed by `far_mask`, followed by
+  // `(upright + tilted)` horizontal width scales.
+  const uprightTrees = []
+  const uprightOther = []
+  const tilted = []
+  for (const stem of all) {
+    if (stem.tilted) tilted.push(stem)
+    else if (isUprightTree(stem)) uprightTrees.push(stem)
+    else uprightOther.push(stem)
+  }
+  const upright = uprightTrees.concat(uprightOther)
+  const treeCount = uprightTrees.length
+  const uprightCount = upright.length
+  const tiltedCount = tilted.length
+  const totalCount = uprightCount + tiltedCount
+  const maskOffset = 48 + uprightCount * 24 + tiltedCount * 32
+  const widthOffset = maskOffset + mask.data.length
+  const { bytes, view } = block('SISC', widthOffset + totalCount * 4, 2)
+  view.setUint32(8, treeCount, true)
+  view.setUint32(12, uprightCount, true)
+  view.setUint32(16, tiltedCount, true)
   view.setFloat32(20, terrain.half * Math.SQRT2, true)
   view.setUint32(24, 24, true)
   view.setUint32(28, 32, true)
   view.setUint32(32, mask.size, true)
-  const widthAt = 48 + count * 24 + mask.data.length
-  for (const [i, stem] of trees.entries()) {
+
+  for (let i = 0; i < uprightCount; i++) {
+    const stem = upright[i]
     const off = 48 + i * 24
     const turn = Math.floor(stem.yaw / (Math.PI * 2) * 65536) * (Math.PI * 2 / 65536)
     view.setFloat32(off, stem.x, true)
@@ -366,8 +656,30 @@ export function encodeForest(prepared, tiles = new Map()) {
     view.setFloat32(off + 16, turn, true)
     const seed = (hash(Math.round(stem.x), Math.round(stem.y), 101) & 0x1fff) || 1
     view.setUint32(off + 20, stem.variant.index | (seed << 8), true)
-    view.setFloat32(widthAt + i * 4, stem.width / stem.variant.width, true)
+    view.setFloat32(widthOffset + i * 4, Math.max(1e-4, stem.width / stem.variant.width), true)
   }
-  bytes.set(mask.data, 48 + count * 24)
-  return { bytes, count, detailed: detailed.length + [...tiles.values()].reduce((sum, stems) => sum + stems.length, 0) }
+  for (let i = 0; i < tiltedCount; i++) {
+    const stem = tilted[i]
+    const off = 48 + uprightCount * 24 + i * 32
+    const turn = Math.floor(stem.yaw / (Math.PI * 2) * 65536) * (Math.PI * 2 / 65536)
+    view.setFloat32(off, stem.x, true)
+    view.setFloat32(off + 4, stem.z, true)
+    view.setFloat32(off + 8, -stem.y, true)
+    view.setFloat32(off + 12, stem.height / stem.variant.height, true)
+    view.setFloat32(off + 16, turn, true)
+    const seed = (hash(Math.round(stem.x), Math.round(stem.y), 101) & 0x1fff) || 1
+    view.setUint32(off + 20, stem.variant.index | (seed << 8), true)
+    view.setFloat32(off + 24, stem.upX ?? 0, true)
+    view.setFloat32(off + 28, stem.upZ ?? 0, true)
+    view.setFloat32(widthOffset + (uprightCount + i) * 4, Math.max(1e-4, stem.width / stem.variant.width), true)
+  }
+  bytes.set(mask.data, maskOffset)
+  return {
+    bytes,
+    count: totalCount,
+    trees: treeCount,
+    upright: uprightCount,
+    tilted: tiltedCount,
+    detailed: detailed.length + [...tiles.values()].reduce((sum, stems) => sum + stems.length, 0),
+  }
 }

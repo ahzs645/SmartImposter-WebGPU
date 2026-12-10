@@ -28,7 +28,7 @@ rustup toolchain install 1.100.1 --profile minimal --target wasm32-unknown-unkno
 npm run engines:build -- --engine=smartimposter --require=smartimposter
 ```
 
-PGMaps generates its sixteen tree drawings and foliage sheet, supplies them with `--models=<absolute path>`, checks the returned bundle's model/source identities and file hashes, then stages it at `public/engines/smartimposter/`. The worker URL and browser protocol stay the same. No renderer code is imported into PGMaps' application bundle.
+PGMaps generates its models (twenty-nine tree drawings, second silhouettes of nine species, and ground and disturbance models: 56 in all, the baker taking up to 64) and foliage sheet, supplies them with `--models=<absolute path>`, checks the returned bundle's model/source identities and file hashes, then stages it at `public/engines/smartimposter/`. The worker URL and browser protocol stay the same. No renderer code is imported into PGMaps' application bundle.
 
 The deployment path requires SmartImposter explicitly. Ordinary local `predev` may skip an uninitialized optional engine or unavailable Rust toolchain. An existing verified bundle can be reused without rebuilding; missing, tampered or stale bundle files trigger rebuilding.
 

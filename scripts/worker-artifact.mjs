@@ -142,7 +142,7 @@ export async function validateWorkerBundle(directory, options = {}) {
   requireValue(WebAssembly.validate(wasm), 'Worker WASM is invalid')
   const asset = JSON.parse(await readFile(join(root, 'assets/manifest.json'), 'utf8'))
   requireValue(record(asset) && asset.version === manifest.assetVersion, 'Generated asset version mismatch')
-  requireValue(Array.isArray(asset.variants) && asset.variants.length > 0 && asset.variants.length <= 16
+  requireValue(Array.isArray(asset.variants) && asset.variants.length > 0 && asset.variants.length <= 64
     && asset.variants.every((variant) => record(variant) && typeof variant.id === 'string' && /^\w+$/.test(variant.id)
       && Number.isFinite(variant.height) && variant.height > 0 && Number.isFinite(variant.width) && variant.width > 0)
     && new Set(asset.variants.map((variant) => variant.id)).size === asset.variants.length, 'Invalid generated asset variants')

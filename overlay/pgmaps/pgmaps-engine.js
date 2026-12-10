@@ -3,7 +3,7 @@ import { encodeForest, prepareScene } from './scene.mjs'
 
 const ENGINE = 'smartimposter'
 const CAPABILITIES = ['packed-arrays', 'packed-arrays-v2', 'stand-components-v1', 'stand-fields-v1',
-  'live-tree-tiles-v1', 'tree-tile-route-v1', 'viewing-gap-v1', 'render-options-v1']
+  'live-tree-tiles-v1', 'tree-tile-route-v1', 'viewing-gap-v1', 'render-options-v1', 'bc-species-v1']
 const TECHNIQUE = 'forest'
 const MAX_PIXELS = 1_300_000
 const SETTLE_SAMPLES = 16
