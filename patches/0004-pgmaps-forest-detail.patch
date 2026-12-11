@@ -8,7 +8,7 @@ index 65df33e..7f022a9 100644
      via_look: bool,
 +    wet_ground: bool,
  }
- 
+
  /// The techniques built into this harness: a JSON list of { name, about }.
 @@ -197,6 +198,7 @@ impl Harness {
              viewing_gap: [0.0; 4],
@@ -17,10 +17,10 @@ index 65df33e..7f022a9 100644
 +            wet_ground: false,
          })
      }
- 
+
 @@ -245,8 +247,9 @@ impl Harness {
      }
- 
+
      /// The PGMaps weather values are sent independently of terrain and trees.
 -    pub fn set_weather(&mut self, cloud: f32, snow: f32, extinction: f32, wind: f32, via_look: bool) {
 +    pub fn set_weather(&mut self, cloud: f32, snow: f32, extinction: f32, wind: f32, via_look: bool, wet_ground: bool) {
@@ -28,7 +28,7 @@ index 65df33e..7f022a9 100644
 +        self.wet_ground = wet_ground;
          self.scene_weather = [cloud.clamp(0.0, 1.0), snow.clamp(0.0, 1.0), extinction.max(0.0), wind.max(0.0)];
      }
- 
+
 @@ -349,6 +352,7 @@ impl Harness {
          uniform.viewing_gap = self.viewing_gap;
          uniform.weather = self.scene_weather;
@@ -36,7 +36,7 @@ index 65df33e..7f022a9 100644
 +        uniform.style[2] = u32::from(self.wet_ground);
          uniform.style[0] = u32::from(scene.has_widths());
          self.ctx.queue.write_buffer(&self.ctx.frame_buffer, 0, bytemuck::bytes_of(&uniform));
- 
+
 diff --git a/harness/src/shaders/common.wgsl b/harness/src/shaders/common.wgsl
 index fc90e61..dd0cdae 100644
 --- a/harness/src/shaders/common.wgsl
@@ -48,7 +48,7 @@ index fc90e61..dd0cdae 100644
 -    style: vec4u,       // x: PGMaps scene, y: VIA convention
 +    style: vec4u,       // x: PGMaps scene, y: VIA convention, z: rain on bare ground
  }
- 
+
  const PI: f32 = 3.14159265;
 @@ -234,8 +234,12 @@ fn foliage_light(frame: Frame, lit: vec3f, leaf: f32, distance: f32) -> vec3f {
      let ambient = select(vec3f(0.004, 0.006, 0.008), vec3f(0.006, 0.007, 0.004), via);
@@ -64,7 +64,7 @@ index fc90e61..dd0cdae 100644
 +    let fill = colour * shoulder * (1.0 - 0.2 * far) + ambient * daylight * (0.6 + 0.65 * far);
      return mix(lit, fill, leaf);
  }
- 
+
 @@ -247,7 +251,10 @@ fn shade_plant(frame: Frame, tx: Texel, look: PlantLook, sun_vis: f32, d: vec3f,
      let solid = look.species_class > 1.5;
      let foliage_only = look.species_class > 0.5 && !solid;

@@ -96,7 +96,7 @@
     },
     {
       "file": "patches/0004-pgmaps-forest-detail.patch",
-      "sha256": "c1f224c214968ccc13ab99e0f8f50c9f76307a6987d5d3ab7376387d890d09ec",
+      "sha256": "8d2e318b2dbbd726b057ee516ff244fee3fb357d1bea274532cca87b9a8cbd88",
       "paths": [
         "harness/src/lib.rs",
         "harness/src/shaders/common.wgsl",
@@ -234,7 +234,7 @@
   },
   "composition": {
     "expectedTree": "e698db527e0cc83e007b832e6b45cf6cf43ff5bd",
-    "inputsSha256": "eab441f37a1d6feb752daa991452cce4e86c546a15b7ecb20e215e9934db362a",
+    "inputsSha256": "4d9671f2e3be1eb96b1e31d941175c7720c90b4ebe1e13c1f373376efd1d7bb3",
     "commitIdentity": {
       "name": "Integration Builder",
       "email": "noreply@local.invalid",
