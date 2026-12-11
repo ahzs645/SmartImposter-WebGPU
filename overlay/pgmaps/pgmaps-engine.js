@@ -156,7 +156,7 @@ async function draw(now) {
     const lighting = lightFor(environment ?? scene.scene.environment)
     if (appliedEnvironment !== environment || newScene) {
       harness.set_light(lighting.sun.drawnAzimuth, lighting.sun.drawnElevation, lighting.intensity, lighting.exposure, 1)
-      harness.set_weather(lighting.cloud, lighting.snow, lighting.extinction, lighting.wind)
+      harness.set_weather(lighting.cloud, lighting.snow, lighting.extinction, lighting.wind, lighting.viaLook)
       appliedEnvironment = environment
     }
     if (newScene || resize) harness.start(TECHNIQUE)

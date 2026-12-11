@@ -179,6 +179,28 @@ test('converts stems in recent wildfire burns to charred snags and scatters cutb
   assert(prepared.props.some((p) => p.variant.id === 'fireweed' || p.variant.id === 'coniferSeedling'))
 })
 
+test('the VIA mirror leaves the selected wind available for Photo match under the same sky', () => {
+  const env = { windMs: 5, visibilityKm: 1000, cloudCover: 0.25, exposureStops: -0.5 }
+  const photo = lightFor({ ...env, look: 'photo' })
+  assert.equal(photo.wind, 5)
+  assert.equal(photo.viaLook, false)
+  assert.equal(photo.extinction, 0)
+  assert.deepEqual(lightFor({ ...env, look: 'via' }), { ...photo, viaLook: true, wind: 0 })
+  assert.deepEqual(lightFor(env), photo)
+  assert.equal(lightFor({ windMs: 0, look: 'photo' }).wind, 0)
+  assert.equal(lightFor({ windMs: -1 }).wind, 0)
+  assert.equal(lightFor({ windMs: 40 }).wind, 20)
+  assert.equal(lightFor({ windMs: NaN }).wind, 1)
+})
+
+test('changing the look leaves terrain, water, stand dimensions and positions identical', () => {
+  const scene = exampleScene()
+  const prepare = (look) => prepareScene({ ...scene, environment: { look, windMs: 2 } }, [variant])
+  const via = prepare('via'), photo = prepare('photo')
+  assert.deepEqual(via.terrain.bytes, photo.terrain.bytes)
+  assert.deepEqual(encodeForest(via).bytes, encodeForest(photo).bytes)
+})
+
 test('exposure adapts to a low or clouded sun by day and returns to night exposure after dusk', () => {
   const at = (elevationDegrees, cloudCover = 0.25) => lightFor({ sunPosition: { azimuthDegrees: 180, elevationDegrees }, cloudCover })
   // The light on level ground, exposed: a 17° winter sun is dimmer than a 38° summer sun, not black.

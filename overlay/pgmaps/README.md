@@ -50,6 +50,21 @@ to 1.3 million pixels and the stand holds up to 500,000 stems. Lighting, snow
 cover and visibility update during the drive. PGMaps' report renderers handle
 report class rasters.
 
+## Road view appearance
+
+In the PGMaps worker, `look: "via"` gives the canopy a warmer olive balance,
+lightens the horizon and holds the water still. `look: "photo"` uses cooler
+diffuse light and takes `windMs` in metres per second. Zero wind keeps the
+shore in focus. Both use the selected sun, exposure and visibility. Scenes
+without a look retain the standalone wind setting.
+
+The forest pass marks mapped water in the signed alpha channel of its HDR
+target. Before temporal accumulation, the water reads the current frame’s
+colour and reverse depth. The reflection can show only visible terrain and
+plants. It falls back to sky where the ray leaves the frame or meets a
+foreground object or other water. The effect changes no terrain height, depth
+sample, tree placement or coverage. It supplies no report classes.
+
 ## Asset provenance
 
 The engine retains SmartImposter's MIT notice. This build generates its own tree

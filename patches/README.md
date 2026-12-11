@@ -6,6 +6,7 @@
 | --- | --- | --- | --- |
 | 1 | `0001-pgmaps-renderer-harness.patch` | Carries the existing PGMaps Rust/WGSL integration: worker hooks, terrain/water data, vegetation dimensions and rendering changes. | Upstream supplies an equivalent supported renderer/worker API; generic fixes are accepted upstream and application behavior is moved into the owned adapter. |
 | 2 | `0002-build-and-docs.patch` | Retains integration-output ignores, the shallow desktop-submodule preference, and the PGMaps entry point in upstream documentation. | These changes are accepted upstream or the integration wrapper makes them unnecessary. |
+| 3 | `0003-pgmaps-preview-lighting.patch` | Adds PGMaps preview lighting and reflections from the visible shore to the forest and temporal passes. | An upstream surface pass handles these effects or exposes equivalent hooks. |
 
 The initial patch contents were derived from upstream `a7097fd7947a1d15a3873a9575be92decb92c033` to the user's fork `19e2a3a70dec8f2d46e327bfc4c68c15e039cb28`. That historical fork is provenance, not the required result of every future build.
 

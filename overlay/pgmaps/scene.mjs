@@ -81,7 +81,10 @@ export function lightFor(env = {}) {
   return {
     sun, intensity, exposure, cloud, snow: env.ground === 'snow' ? 1 : 0,
     extinction: visibility >= 1000 ? 0 : 3.912 / (Math.max(0.1, visibility) * 1000),
-    wind: env.windMs ?? 1,
+    // Standalone scenes without a look retain their weather. PGMaps sends an explicit
+    // VIA convention (a still surface) or Photo match (wind over water).
+    viaLook: env.look === 'via',
+    wind: env.look === 'via' ? 0 : clamp(finite(env.windMs) ? env.windMs : 1, 0, 20),
   }
 }
 

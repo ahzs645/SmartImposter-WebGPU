@@ -1,0 +1,297 @@
+diff --git a/harness/src/lib.rs b/harness/src/lib.rs
+index 8b208c0..65df33e 100644
+--- a/harness/src/lib.rs
++++ b/harness/src/lib.rs
+@@ -70,6 +70,7 @@ pub struct Harness {
+     debug: u32,
+     viewing_gap: [f32; 4],
+     scene_weather: [f32; 4],
++    via_look: bool,
+ }
+
+ /// The techniques built into this harness: a JSON list of { name, about }.
+@@ -195,6 +196,7 @@ impl Harness {
+             debug: 0,
+             viewing_gap: [0.0; 4],
+             scene_weather: [0.0; 4],
++            via_look: false,
+         })
+     }
+
+@@ -243,7 +245,8 @@ impl Harness {
+     }
+
+     /// The PGMaps weather values are sent independently of terrain and trees.
+-    pub fn set_weather(&mut self, cloud: f32, snow: f32, extinction: f32, wind: f32) {
++    pub fn set_weather(&mut self, cloud: f32, snow: f32, extinction: f32, wind: f32, via_look: bool) {
++        self.via_look = via_look;
+         self.scene_weather = [cloud.clamp(0.0, 1.0), snow.clamp(0.0, 1.0), extinction.max(0.0), wind.max(0.0)];
+     }
+
+@@ -345,6 +348,7 @@ impl Harness {
+         let mut uniform = FrameUniform::new(&info, &self.ctx.light, w, h, scene.forest_radius, terrain.half, scene.plant_count() as u32, self.debug);
+         uniform.viewing_gap = self.viewing_gap;
+         uniform.weather = self.scene_weather;
++        uniform.style[1] = u32::from(self.via_look);
+         uniform.style[0] = u32::from(scene.has_widths());
+         self.ctx.queue.write_buffer(&self.ctx.frame_buffer, 0, bytemuck::bytes_of(&uniform));
+
+diff --git a/harness/src/shaders/common.wgsl b/harness/src/shaders/common.wgsl
+index d8d31e1..fc90e61 100644
+--- a/harness/src/shaders/common.wgsl
++++ b/harness/src/shaders/common.wgsl
+@@ -21,7 +21,7 @@ struct Frame {
+     counters: vec4u,     // frame number, frames still, scene plants, debug view
+     viewing_gap: vec4f,  // x/z direction, half angle (radians), length (metres)
+     weather: vec4f,      // cloud share, snow on the ground, extinction per metre, wind m/s
+-    style: vec4u,       // x: PGMaps scene
++    style: vec4u,       // x: PGMaps scene, y: VIA convention
+ }
+
+ const PI: f32 = 3.14159265;
+@@ -129,7 +129,7 @@ fn sky_color(frame: Frame, d: vec3f) -> vec3f {
+     if (y < 0.0) { c = horizon * mix(1.0, 0.85, clamp(-y * 4.0, 0.0, 1.0)); }
+     let s = max(dot(d, L), 0.0);
+     c += vec3f(1.0, 0.85, 0.62) * (0.15 * pow(s, 6.0) + 0.45 * pow(s, 64.0));
+-    if (y > 0.0) {
++    if (y > 0.0 && (frame.style.x == 0u || frame.weather.x > 0.0)) {
+         let uv = d.xz / (y + 0.06) * 0.55;
+         let n = cloud_fbm(uv * 1.3);
+         let cover = smoothstep(0.52, 0.72, n) * smoothstep(0.0, 0.12, y);
+@@ -140,7 +140,10 @@ fn sky_color(frame: Frame, d: vec3f) -> vec3f {
+     if (dot(d, L) > 0.99995) { c += vec3f(60.0, 52.0, 40.0); }
+     if (frame.style.x != 0u) {
+         let haze_light = clamp(0.27 + 1.25 * L.y, 0.036, 1.0);
+-        let clear = mix(horizon, zenith, pow(max(y, 0.0), 0.5));
++        // The VIA plates have a pale horizon against which to read the ridge.
++        let clear = select(mix(horizon, zenith, sqrt(max(y, 0.0))),
++            mix(vec3f(1.3, 1.5, 1.7), vec3f(0.13, 0.31, 0.59), smoothstep(0.0, 0.32, y)),
++            frame.style.y != 0u);
+         let clouded = mix(vec3f(0.53, 0.61, 0.70), c, 0.4);
+         c = mix(clear, clouded, frame.weather.x) * haze_light;
+         if (dot(d, L) > 0.99995 && L.y > 0.0) {
+@@ -159,6 +162,7 @@ fn haze_color(frame: Frame, d: vec3f) -> vec3f {
+ fn apply_haze(frame: Frame, col: vec3f, d: vec3f, t: f32) -> vec3f {
+     let beta = (vec3f(5.8e-6, 13.5e-6, 33.1e-6) + 2.0e-6) * frame.params.y;
+     if (frame.style.x != 0u) {
++        if (frame.weather.z == 0.0) { return col; }
+         let transmittance = exp(-frame.weather.z * t);
+         return mix(sky_color(frame, normalize(vec3f(d.x, 0.045, d.z))), col, transmittance);
+     }
+@@ -219,6 +223,22 @@ struct PlantLook {
+     trans: vec3f,    // the variant's mean leaf transmission per unit of albedo (pack: impostor_trans)
+ }
+
++// The same diffuse fill for bough cards and their distant impostors. As the
++// crown shrinks, individual black gaps and bright needles merge. Keep the
++// species colour and its lighting, with a warmer olive balance in the VIA preview.
++fn foliage_light(frame: Frame, lit: vec3f, leaf: f32, distance: f32) -> vec3f {
++    if (frame.style.x == 0u || leaf == 0.0) { return lit; }
++    let far = smoothstep(80.0, 1000.0, distance);
++    let via = frame.style.y != 0u;
++    let daylight = clamp(0.25 + 1.2 * frame.sun_dir.y, 0.0, 1.0);
++    let ambient = select(vec3f(0.004, 0.006, 0.008), vec3f(0.006, 0.007, 0.004), via);
++    let luma = dot(lit, vec3f(0.2126, 0.7152, 0.0722));
++    let neutral = select(vec3f(0.9, 1.0, 1.1), vec3f(1.05, 1.0, 0.78), via);
++    let colour = mix(lit, luma * neutral, 0.16 + 0.28 * far);
++    let fill = colour * (1.0 - 0.2 * far) + ambient * daylight * (0.4 + 0.6 * far);
++    return mix(lit, fill, leaf);
++}
++
+ // Sunlight, sky light and haze on an impostor texel: impostor.rchit and main.rgen's lighting of
+ // an impostor hit. `sun_vis` is the share of the sun that reaches the texel (1 = unshadowed: the
+ // desktop traces it; the harness has no shadows of its own). `d`: unit view ray, `t`: distance.
+@@ -262,5 +282,5 @@ fn shade_plant(frame: Frame, tx: Texel, look: PlantLook, sun_vis: f32, d: vec3f,
+     if (frame.counters.w != 0u) {
+         return debug_view(frame, n, albedo, ao, sh, albedo / PI * E * max(ndl, 0.0) * sh + albedo * amb * ao);
+     }
+-    return apply_haze(frame, direct + albedo * amb * ao, d, t);
++    return apply_haze(frame, foliage_light(frame, direct + albedo * amb * ao, leafiness, t), d, t);
+ }
+diff --git a/harness/src/techniques/forest/light.wgsl b/harness/src/techniques/forest/light.wgsl
+index 886d4c8..c375b8f 100644
+--- a/harness/src/techniques/forest/light.wgsl
++++ b/harness/src/techniques/forest/light.wgsl
+@@ -220,26 +220,28 @@ fn fs(@builtin(position) fc: vec4f) -> Lit {
+             let canopy = mix(vec3f(0.037, 0.064, 0.019) * texture, vec3f(0.29, 0.37, 0.31), 0.43 * frame.weather.y);
+             crown_col = canopy * (sky_up + E / PI * (0.23 + 0.77 * max(ndl, 0.0)));
+         }
++        var alpha = 1.0;
+         if (water > 0.02) {
+             let up = vec3f(0.0, 1.0, 0.0);
+             let cosv = max(dot(-d, up), 0.0);
+             let F = 0.02 + 0.98 * pow(1.0 - cosv, 5.0);
+             let deep = vec3f(0.02, 0.045, 0.05) * (E.g * max(L.y, 0.0) / PI + 0.2);
+             let shallow = smoothstep(0.02, 0.6, water);
+-            var reflected_up = up;
+             if (fu.mode.w != 0u) {
+-                let ripple = 0.009 * sqrt(frame.weather.w);
+-                reflected_up = normalize(up + vec3f(ripple * (vnoise(world.xz * 1.1) - 0.5), 0.0,
+-                    ripple * (vnoise(world.zx * 1.7) - 0.5)));
++                // Negative alpha marks only mapped water. The temporal pass has the
++                // entire lit picture and its depth, so it can reflect the visible shore.
++                alpha = -shallow;
++                col = mix(col, deep, shallow);
++            } else {
++                col = mix(col, mix(deep, sky_color(frame, reflect(d, up)), F), shallow);
+             }
+-            col = mix(col, mix(deep, sky_color(frame, reflect(d, reflected_up)), F), shallow);
+             crown_share *= 1.0 - shallow;
+         }
+         col = mix(col, crown_col, crown_share);
+         if (frame.counters.w != 0u) {
+             out.colour = vec4f(debug_view(frame, n, alb, ao, sh, col), 1.0);
+         } else {
+-            out.colour = vec4f(apply_haze(frame, col, d, t), 1.0);
++            out.colour = vec4f(apply_haze(frame, col, d, t), alpha);
+         }
+         if (frame.counters.w == 1u) { out.colour = vec4f(0.45, 0.45, 0.45, 1.0); }
+         return out;
+@@ -333,7 +335,8 @@ fn fs(@builtin(position) fc: vec4f) -> Lit {
+         if (frame.counters.w != 0u) {
+             out.colour = vec4f(debug_view(frame, n, albedo, ao, sh, albedo / PI * E * max(ndl, 0.0) * sh + albedo * amb * ao), 1.0);
+         } else {
+-            out.colour = vec4f(apply_haze(frame, direct + albedo * amb * ao, d, t), 1.0);
++            let lit = foliage_light(frame, direct + albedo * amb * ao, select(0.0, 1.0, leaf), t);
++            out.colour = vec4f(apply_haze(frame, lit, d, t), 1.0);
+         }
+     } else {
+         // ---- an impostor texel (common.wgsl shade_plant, the desktop's)
+diff --git a/harness/src/techniques/near/temporal.rs b/harness/src/techniques/near/temporal.rs
+index 1035fcc..b224b5b 100644
+--- a/harness/src/techniques/near/temporal.rs
++++ b/harness/src/techniques/near/temporal.rs
+@@ -119,6 +119,12 @@ impl Temporal {
+                 tex(2, wgpu::TextureSampleType::Depth),
+                 tex(3, unfiltered),
+                 tex(4, unfiltered),
++                wgpu::BindGroupLayoutEntry {
++                    binding: 5,
++                    visibility: wgpu::ShaderStages::FRAGMENT,
++                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
++                    count: None,
++                },
+             ],
+         });
+         let raw_view = view(&raw);
+@@ -132,12 +138,13 @@ impl Temporal {
+                     wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&ctx.targets.depth_view) },
+                     wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&hist[k]) },
+                     wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&mean[k]) },
++                    wgpu::BindGroupEntry { binding: 5, resource: ctx.frame_buffer.as_entire_binding() },
+                 ],
+             })
+         };
+         let binds = [bind(0), bind(1)];
+         let pl = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("temporal"), bind_group_layouts: &[Some(&layout)], immediate_size: 0 });
+-        let module = d.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("temporal"), source: wgpu::ShaderSource::Wgsl(include_str!("temporal.wgsl").into()) });
++        let module = ctx.shader("temporal", include_str!("temporal.wgsl"));
+         let target = |format| Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL });
+         let pipeline = d.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+             label: Some("temporal"),
+diff --git a/harness/src/techniques/near/temporal.wgsl b/harness/src/techniques/near/temporal.wgsl
+index 88be1d1..1589257 100644
+--- a/harness/src/techniques/near/temporal.wgsl
++++ b/harness/src/techniques/near/temporal.wgsl
+@@ -28,6 +28,8 @@ struct Temporal {
+ @group(0) @binding(3) var hist_tex: texture_2d<f32>;   // rgb the picture so far, a the distance of what it shows
+ @group(0) @binding(4) var mean_tex: texture_2d<f32>;   // rgb the plain average of the still frames
+
++@group(0) @binding(5) var<uniform> frame: Frame;
++
+ struct Out {
+     @location(0) color: vec4f,
+     @location(1) hist: vec4f,
+@@ -81,11 +83,81 @@ fn clip_to_box(bmin: vec3f, bmax: vec3f, h: vec3f) -> vec3f {
+     return select(h, c + v / m, m > 1.0);
+ }
+
++// Screen-space reflection of the current, already lit shore. In reverse Z the reflected
++// ray projects from p to its vanishing point as depth falls from z to zero. Correct that
++// point twice with the depth actually found there. Never read another water pixel as land.
++fn shore_reflection(p: vec2f, z: f32, ray: vec3f) -> vec4f {
++    let clip = frame.view_proj * vec4f(ray, 0.0);
++    if (clip.w <= 0.001) { return vec4f(0.0); }
++    let far_uv = vec2f(0.5) + clip.xy / clip.w * vec2f(0.5, -0.5);
++    var uv = far_uv;
++    for (var i = 0; i < 3; i++) {
++        let edge = min(uv, 1.0 - uv);
++        if (min(edge.x, edge.y) <= 0.0) { return vec4f(0.0); }
++        let q = vec2i(uv * u.size.xy);
++        let depth = textureLoad(depth_tex, q, 0);
++        if (depth <= 0.0 || depth >= z) { return vec4f(0.0); }
++        if (i == 2) {
++            let hit = textureLoad(cur_tex, q, 0);
++            if (hit.a < 0.0) { return vec4f(0.0); }
++            // Fade only where the reflected ray approaches an edge. A level
++            // lake should mirror the terrain right to the left and right borders.
++            let fade = abs(far_uv - p * u.size.zw) * 0.09 + u.size.zw;
++            let w = smoothstep(vec2f(0.0), fade, edge);
++            return vec4f(hit.rgb, min(w.x, w.y));
++        }
++        uv = mix(far_uv, p * u.size.zw, depth / z);
++    }
++    return vec4f(0.0);
++}
++
++// The same mapped surface in both looks. Still water keeps the ridge in focus. In
++// Photo match the slopes are anchored in world metres and fine ripples fade with
++// their pixel footprint. The sky is also the fallback beyond the picture's edge.
++fn water_colour(p: vec2f, z: f32, d: vec3f, t: f32) -> vec3f {
++    let wind = frame.weather.w;
++    let via = frame.style.y != 0u;
++    let rough = sqrt(0.00512 * wind);
++    var slope = vec2f(0.0);
++    if (wind > 0.0) {
++        let xz = frame.cam_pos.xz + d.xz * t;
++        let footprint = t * frame.cam_up.w;
++        let swell = vec2f(vnoise(xz * 0.37), vnoise(xz.yx * 0.43 + 7.0)) - 0.5;
++        let chop = vec2f(vnoise(xz * 2.7), vnoise(xz.yx * 3.1 + 5.0)) - 0.5;
++        // Limit steep facets in a gust. Keep the wind response through the
++        // reflection weight even after the fine waves fall below a pixel.
++        let tilt = 1.23 * rough / (0.8 + 3.5 * rough);
++        slope = tilt * (swell * (1.0 - smoothstep(1.0, 4.0, footprint))
++            + 1.5 * chop * (1.0 - smoothstep(0.08, 0.65, footprint)));
++    }
++    let n = normalize(vec3f(slope.x, 1.0, slope.y));
++    let angle = clamp(dot(-d, n), 0.0, 1.0);
++    let fresnel = 0.02 + 0.98 * pow(1.0 - angle, 5.0);
++    let r = reflect(d, n);
++    let ray = vec3f(r.x, abs(r.y), r.z);
++    let sun = frame.sun_dir;
++    let light = sun.w * max(sun.y, 0.0) / PI + 0.2;
++    let deep = vec3f(0.023, 0.056, 0.066) * light;
++    let tint = select(vec3f(0.17, 0.195, 0.19), vec3f(0.13, 0.15, 0.20), via);
++    // Wind exposes slivers of bright horizon between darker facets.
++    let facet = dot(slope, d.xz);
++    let sparkle = smoothstep(0.11, 0.16, facet);
++    let brightness = 1.0 + clamp(6.3 * facet, -0.56, 0.8) + 1.5 * sparkle * (1.0 - frame.weather.x);
++    let sky = min(sky_color(frame, ray), vec3f(1.5)) * tint * brightness;
++    let shore = shore_reflection(p, z, ray);
++    let mirror = mix(shore.rgb * vec3f(0.7, 0.75, 0.86), deep * brightness, 0.25);
++    let reflection = mix(sky, mirror, shore.a * (1.0 - min(0.9, rough * 3.5)));
++    let shine = pow(clamp(dot(ray, sun.xyz), 0.0, 1.0), 1.0 / (0.00008 + 0.04 * rough * rough));
++    let glint = shine * (1.0 - frame.weather.x) * (1.0 - shore.a) * sun_color(frame);
++    return apply_haze(frame, mix(deep * sqrt(brightness), reflection + glint, fresnel), d, t);
++}
++
+ @fragment
+ fn fs(@builtin(position) pos: vec4f) -> Out {
+     let p = vec2i(pos.xy);
+     let size = vec2i(u.size.xy);
+-    let cur = textureLoad(cur_tex, p, 0).rgb;
++    let surface = textureLoad(cur_tex, p, 0);
++    var cur = surface.rgb;
+     let z = textureLoad(depth_tex, p, 0);
+     let ndc = vec2f(pos.x * u.size.z * 2.0 - 1.0, 1.0 - pos.y * u.size.w * 2.0);
+     let h4 = u.inv_view_proj * vec4f(ndc, z, 1.0);
+@@ -93,6 +165,9 @@ fn fs(@builtin(position) pos: vec4f) -> Out {
+     let dir = normalize(h4.xyz);
+     var t = MAX_DIST;
+     if (!sky) { t = min(length(h4.xyz / h4.w), MAX_DIST); }
++    if (surface.a < 0.0 && !sky) {
++        cur = mix(cur, water_colour(pos.xy, z, dir, t), -surface.a);
++    }
+     let still = u.params.x;
+
+     if (u.params.y > 0.5) {
