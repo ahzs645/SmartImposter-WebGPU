@@ -1,0 +1,185 @@
+diff --git a/harness/src/lib.rs b/harness/src/lib.rs
+index 65df33e..7f022a9 100644
+--- a/harness/src/lib.rs
++++ b/harness/src/lib.rs
+@@ -71,6 +71,7 @@ pub struct Harness {
+     viewing_gap: [f32; 4],
+     scene_weather: [f32; 4],
+     via_look: bool,
++    wet_ground: bool,
+ }
+ 
+ /// The techniques built into this harness: a JSON list of { name, about }.
+@@ -197,6 +198,7 @@ impl Harness {
+             viewing_gap: [0.0; 4],
+             scene_weather: [0.0; 4],
+             via_look: false,
++            wet_ground: false,
+         })
+     }
+ 
+@@ -245,8 +247,9 @@ impl Harness {
+     }
+ 
+     /// The PGMaps weather values are sent independently of terrain and trees.
+-    pub fn set_weather(&mut self, cloud: f32, snow: f32, extinction: f32, wind: f32, via_look: bool) {
++    pub fn set_weather(&mut self, cloud: f32, snow: f32, extinction: f32, wind: f32, via_look: bool, wet_ground: bool) {
+         self.via_look = via_look;
++        self.wet_ground = wet_ground;
+         self.scene_weather = [cloud.clamp(0.0, 1.0), snow.clamp(0.0, 1.0), extinction.max(0.0), wind.max(0.0)];
+     }
+ 
+@@ -349,6 +352,7 @@ impl Harness {
+         uniform.viewing_gap = self.viewing_gap;
+         uniform.weather = self.scene_weather;
+         uniform.style[1] = u32::from(self.via_look);
++        uniform.style[2] = u32::from(self.wet_ground);
+         uniform.style[0] = u32::from(scene.has_widths());
+         self.ctx.queue.write_buffer(&self.ctx.frame_buffer, 0, bytemuck::bytes_of(&uniform));
+ 
+diff --git a/harness/src/shaders/common.wgsl b/harness/src/shaders/common.wgsl
+index fc90e61..dd0cdae 100644
+--- a/harness/src/shaders/common.wgsl
++++ b/harness/src/shaders/common.wgsl
+@@ -21,7 +21,7 @@ struct Frame {
+     counters: vec4u,     // frame number, frames still, scene plants, debug view
+     viewing_gap: vec4f,  // x/z direction, half angle (radians), length (metres)
+     weather: vec4f,      // cloud share, snow on the ground, extinction per metre, wind m/s
+-    style: vec4u,       // x: PGMaps scene, y: VIA convention
++    style: vec4u,       // x: PGMaps scene, y: VIA convention, z: rain on bare ground
+ }
+ 
+ const PI: f32 = 3.14159265;
+@@ -234,8 +234,12 @@ fn foliage_light(frame: Frame, lit: vec3f, leaf: f32, distance: f32) -> vec3f {
+     let ambient = select(vec3f(0.004, 0.006, 0.008), vec3f(0.006, 0.007, 0.004), via);
+     let luma = dot(lit, vec3f(0.2126, 0.7152, 0.0722));
+     let neutral = select(vec3f(0.9, 1.0, 1.1), vec3f(1.05, 1.0, 0.78), via);
+-    let colour = mix(lit, luma * neutral, 0.16 + 0.28 * far);
+-    let fill = colour * (1.0 - 0.2 * far) + ambient * daylight * (0.4 + 0.6 * far);
++    // Smooth the very bright sun-facing needles once they are smaller than
++    // a pixel. A luminance shoulder preserves hue and leaves shadows alone.
++    let stand = smoothstep(30.0, 340.0, distance);
++    let colour = mix(lit, luma * neutral, 0.16 + 0.28 * far + 0.12 * stand);
++    let shoulder = 1.0 / (1.0 + 4.0 * stand * max(luma - 0.035, 0.0));
++    let fill = colour * shoulder * (1.0 - 0.2 * far) + ambient * daylight * (0.6 + 0.65 * far);
+     return mix(lit, fill, leaf);
+ }
+ 
+@@ -247,7 +251,10 @@ fn shade_plant(frame: Frame, tx: Texel, look: PlantLook, sun_vis: f32, d: vec3f,
+     let solid = look.species_class > 1.5;
+     let foliage_only = look.species_class > 0.5 && !solid;
+     let guess = smoothstep(0.85, 1.0, alb.g / max(alb.r, 1e-4));
+-    var leafiness = max(guess, tx.vis.a);
++    // PGMaps bakes a coverage-weighted leaf fraction, even on grey
++    // needles and pale trunks. The colour heuristic mistakes birch bark
++    // for foliage. Retain the desktop fallback for older, unmasked packs.
++    var leafiness = select(max(guess, tx.vis.a), tx.vis.a, frame.style.x != 0u);
+     if (solid) { leafiness = 0.0; }
+     if (foliage_only) { leafiness = 1.0; }
+     var albedo = alb * tree_tint(look.seed, leafiness);
+@@ -274,7 +281,8 @@ fn shade_plant(frame: Frame, tx: Texel, look: PlantLook, sun_vis: f32, d: vec3f,
+         // a crown of glossy leaves: a Fresnel sheen of the view / sun geometry
+         let v_dh = max(dot(-d, normalize(L - d)), 0.0);
+         let F = 0.04 + 0.96 * pow(1.0 - v_dh, 5.0);
+-        direct += E * (1.05 * F / (8.0 * PI)) * sh;
++        // Match the matte generated leaf cards across the mesh handoff.
++        if (frame.style.x == 0u) { direct += E * (1.05 * F / (8.0 * PI)) * sh; }
+     }
+     let sky_up = vec3f(0.13, 0.20, 0.36);
+     let ground = vec3f(0.05, 0.06, 0.035);
+diff --git a/harness/src/techniques/forest/light.wgsl b/harness/src/techniques/forest/light.wgsl
+index c375b8f..3f05571 100644
+--- a/harness/src/techniques/forest/light.wgsl
++++ b/harness/src/techniques/forest/light.wgsl
+@@ -114,12 +114,29 @@ fn pgmaps_ground(world: vec3f, slope: f32, cover: f32, category: u32, age: f32,
+         case 2u: { soil = mix(litter, grass, 0.45 + 0.3 * patches); }
+         case 3u: { soil = grass; }
+         case 4u: { soil = vec3f(0.25, 0.235, 0.21); }
++        // A water polygon can extend onto dry DEM posts. Exposed
++        // sediment still shows through the shallow edge of the lake.
++        case 5u: { soil = mix(vec3f(0.115, 0.081, 0.052), vec3f(0.20, 0.158, 0.098), patches); }
+         case 6u: { soil = mix(vec3f(0.27, 0.18, 0.09), grass, smoothstep(0.0, 0.45, age)); }
+         case 7u: { soil = mix(vec3f(0.062, 0.048, 0.035), grass * 0.92, smoothstep(0.05, 0.6, age)); }
+         case 8u: { soil = vec3f(0.30, 0.265, 0.21); } // road
+         default: {}
+     }
+     let texture = 0.8 + 0.26 * vnoise(world.xz * 0.55) + 0.1 * vnoise(world.xz * 4.7) + 0.06 * vnoise(world.xz * 13.0);
++    // Fine litter fades to its mean before sub-pixel detail shimmers.
++    let footprint = distance(world, frame.cam_pos.xyz) * frame.cam_up.w;
++    let fleck = (vnoise(world.xz * 8.5) - 0.5) * (1.0 - smoothstep(0.04, 0.18, footprint));
++    let clump = (vnoise(world.xz * 0.91) - 0.5) * (1.0 - smoothstep(0.4, 1.6, footprint));
++    soil *= 1.0 + 0.3 * fleck + 0.3 * clump;
++    if (footprint < 0.05) {
++        let grain = vnoise(world.xz * 37.0) - 0.5;
++        soil *= 1.0 + 0.48 * grain * (1.0 - smoothstep(0.012, 0.05, footprint));
++    }
++    if (frame.style.z != 0u) {
++        // Rain darkens exposed soil and rock more than the sheltered floor.
++        let wet = (1.0 - 0.58 * cover) * (0.68 + 0.32 * patches);
++        soil *= mix(vec3f(1.0), vec3f(0.49, 0.54, 0.6), wet);
++    }
+     let snow = frame.weather.y * (1.0 - smoothstep(0.12, 0.52, slope)) * (1.0 - 0.76 * cover);
+     return mix(soil * texture, vec3f(0.69, 0.75, 0.79), snow);
+ }
+@@ -226,7 +243,9 @@ fn fs(@builtin(position) fc: vec4f) -> Lit {
+             let cosv = max(dot(-d, up), 0.0);
+             let F = 0.02 + 0.98 * pow(1.0 - cosv, 5.0);
+             let deep = vec3f(0.02, 0.045, 0.05) * (E.g * max(L.y, 0.0) / PI + 0.2);
+-            let shallow = smoothstep(0.02, 0.6, water);
++            // The shallowest submerged PGMaps post is 0.4 m. Complete
++            // the fade there so the bank colour cannot veil a flat lake.
++            let shallow = smoothstep(0.02, select(0.6, 0.4, fu.mode.w != 0u), water);
+             if (fu.mode.w != 0u) {
+                 // Negative alpha marks only mapped water. The temporal pass has the
+                 // entire lit picture and its depth, so it can reflect the visible shore.
+diff --git a/harness/src/techniques/near/temporal.wgsl b/harness/src/techniques/near/temporal.wgsl
+index 1589257..514d112 100644
+--- a/harness/src/techniques/near/temporal.wgsl
++++ b/harness/src/techniques/near/temporal.wgsl
+@@ -137,15 +137,16 @@ fn water_colour(p: vec2f, z: f32, d: vec3f, t: f32) -> vec3f {
+     let ray = vec3f(r.x, abs(r.y), r.z);
+     let sun = frame.sun_dir;
+     let light = sun.w * max(sun.y, 0.0) / PI + 0.2;
+-    let deep = vec3f(0.023, 0.056, 0.066) * light;
+-    let tint = select(vec3f(0.17, 0.195, 0.19), vec3f(0.13, 0.15, 0.20), via);
++    let deep = select(vec3f(0.023, 0.056, 0.066), vec3f(0.034, 0.041, 0.081), via) * light;
++    let tint = select(vec3f(0.17, 0.195, 0.19), vec3f(0.105, 0.114, 0.19), via);
+     // Wind exposes slivers of bright horizon between darker facets.
+     let facet = dot(slope, d.xz);
+     let sparkle = smoothstep(0.11, 0.16, facet);
+     let brightness = 1.0 + clamp(6.3 * facet, -0.56, 0.8) + 1.5 * sparkle * (1.0 - frame.weather.x);
+     let sky = min(sky_color(frame, ray), vec3f(1.5)) * tint * brightness;
+     let shore = shore_reflection(p, z, ray);
+-    let mirror = mix(shore.rgb * vec3f(0.7, 0.75, 0.86), deep * brightness, 0.25);
++    let reflected = shore.rgb * select(vec3f(0.7, 0.75, 0.86), vec3f(0.64, 0.63, 0.82), via);
++    let mirror = mix(reflected, deep * brightness, 0.25);
+     let reflection = mix(sky, mirror, shore.a * (1.0 - min(0.9, rough * 3.5)));
+     let shine = pow(clamp(dot(ray, sun.xyz), 0.0, 1.0), 1.0 / (0.00008 + 0.04 * rough * rough));
+     let glint = shine * (1.0 - frame.weather.x) * (1.0 - shore.a) * sun_color(frame);
+diff --git a/harness/src/techniques/tz_forest.rs b/harness/src/techniques/tz_forest.rs
+index a461dc9..b615877 100644
+--- a/harness/src/techniques/tz_forest.rs
++++ b/harness/src/techniques/tz_forest.rs
+@@ -234,8 +234,20 @@ impl Quadtree {
+             let p = Vec3::from(pos);
+             let extent = scale.max(width);
+             let r = (v.radius + v.center.length()) * extent;
+-            node.lo = node.lo.min(p - r);
+-            node.hi = node.hi.max(p + r);
++            // In SISC v2 an upright plant turns about Y. Enclose the horizontal
++            // corners for every yaw (including its packed rounding), but never
++            // stretch the vertical extent by the crown width or vice versa.
++            // Tilted stems and legacy packs retain the enclosing sphere.
++            if size[0] > 0.0 && tilt == [0, 0] {
++                let corner = v.bmin.abs().max(v.bmax.abs());
++                let span = corner.x.hypot(corner.z) * width;
++                let pad = Vec3::splat(0.01);
++                node.lo = node.lo.min(p + Vec3::new(-span, v.bmin.y * scale, -span) - pad);
++                node.hi = node.hi.max(p + Vec3::new(span, v.bmax.y * scale, span) + pad);
++            } else {
++                node.lo = node.lo.min(p - r);
++                node.hi = node.hi.max(p + r);
++            }
+             node.reach = node.reach.max(reach_of(vi, extent) + r);
+         };
+         for (k, p) in upright.iter().enumerate() {

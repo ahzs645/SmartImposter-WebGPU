@@ -296,3 +296,59 @@ test('the coarse forest draws the inventory crown closure, cell by cell', () => 
     }
   }
 })
+
+test('mature drawings are stable through streaming and respect the species, form and crown dimensions', () => {
+  const src = smallScene()
+  const variants = ['spruce', 'spruce_v1', 'spruce_v2', 'spruceYoung', 'shrub'].map((id) => ({ ...variant, id }))
+  const data = []
+  for (let x = -9; x <= 9; x++) for (let y = -9; y <= 9; y++) data.push(x, y, 210, 0, 19, 4, 0.5, 0)
+  data.push(0, 0, 210, 0, 4, 2, 0.5, 1, 0, 1, 210, 0, 2, 1, 0.5, 2)
+  src.trees = { fields: [...fields, 'form'], species: ['spruce'], data, count: data.length / 8 }
+  const world = prepareScene(src, variants)
+  assert.deepEqual(world.tileTrees(data, src.trees.fields, src.trees.species), world.detailed)
+  const mature = world.detailed.slice(0, -2)
+  assert.deepEqual(new Set(mature.map((p) => p.variant.id)), new Set(['spruce', 'spruce_v1', 'spruce_v2']))
+  assert(mature.every((p) => p.height === 19 && p.width === 4))
+  assert.deepEqual(world.detailed.slice(-2).map((p) => p.variant.id), ['spruceYoung', 'shrub'])
+  const pair = prepareScene(src, variants.filter((p) => p.id !== 'spruce_v2'))
+  assert.deepEqual(new Set(pair.detailed.slice(0, -2).map((p) => p.variant.id)), new Set(['spruce', 'spruce_v1']))
+})
+
+test('understory follows a displaced eye or the route, avoiding the lake, road and cleared areas', () => {
+  const src = smallScene()
+  const variants = [variant, { id: 'huckleberry', kind: 1, width: 1.8, height: 1.3 }]
+  const side = 101
+  src.camera = { position: [530, 0, 901.6] }
+  src.terrain = {
+    west: -1000, south: -1000, spacing: 20, columns: side, rows: side,
+    heights: Array(side ** 2).fill(900),
+    canopy: Array(side ** 2).fill(0),
+    cover: Array.from({ length: side ** 2 }, (_, i) => i % side >= 78 ? 5 : 0),
+  }
+  src.roadScars = [{ ring: [[480, -100], [500, -100], [500, 100], [480, 100], [480, -100]] }]
+  src.openings = [{ rings: [[[420, 20], [570, 20], [570, 80], [420, 80], [420, 20]]], ageYears: 0 }]
+  const a = prepareScene(src, variants)
+  assert(a.understory.length > 50)
+  assert(a.props.length > 0 && a.props.every((p) => Math.hypot(p.x - 530, p.y) <= 220))
+  assert(a.understory.every((p) => Math.hypot(p.x - 530, p.y) <= 90 && Math.abs(p.z - 900) < 1e-6))
+  assert(a.understory.every((p) => p.x < 551 && (p.x <= 481 || p.x >= 499) && (p.y < 21 || p.y > 79)))
+  src.liveTreeTiles = { size: 256, generation: 1, route: [[-150, -150], [-150, 150]] }
+  const b = prepareScene(src, variants)
+  assert(b.understory.length > 100)
+  assert(b.understory.every((p) => {
+    const distance = Math.hypot(p.x + 150, Math.max(0, Math.abs(p.y) - 150))
+    return distance >= 5 && distance <= 90
+  }))
+  assert(b.props.length + b.understory.length <= 45_000)
+  src.camera.position[0] = -150
+  assert.deepEqual(prepareScene(src, variants).understory, b.understory)
+})
+
+test('only rain wets bare ground, independent of cloud cover and lake wind', () => {
+  const env = { cloudCover: 1, look: 'photo', windMs: 5 }
+  const dry = lightFor({ ...env, weather: 'overcast' })
+  assert.equal(dry.wetGround, false)
+  assert.deepEqual(lightFor({ ...env, weather: 'rain' }), { ...dry, wetGround: true })
+  assert.equal(lightFor({ ...env, weather: 'rain', ground: 'snow' }).wetGround, false)
+  assert.equal(lightFor({ ...env, weather: 'snow' }).wetGround, false)
+})

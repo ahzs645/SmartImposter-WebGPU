@@ -26,8 +26,8 @@
     }
   ],
   "composition": {
-    "expectedTree": "1698852fea777d6f4df0367605c45b91f9bf7c3a",
-    "inputsSha256": "c34a25b5fa2ec7b3c6963036f5360338cabbf6964b7923cbc0e415b748967c0c",
+    "expectedTree": "e698db527e0cc83e007b832e6b45cf6cf43ff5bd",
+    "inputsSha256": "eab441f37a1d6feb752daa991452cce4e86c546a15b7ecb20e215e9934db362a",
     "commitIdentity": {
       "name": "Integration Builder",
       "email": "noreply@local.invalid",
@@ -103,6 +103,19 @@
       ],
       "purpose": "Carry the selected PGMaps look into canopy and sky lighting and resolve mapped water against the current frame's lit shore and reverse depth.",
       "removeWhen": "Upstream supplies equivalent look and reflection hooks, or the integration can shade the water using an upstream surface pass."
+    },
+    {
+      "file": "patches/0004-pgmaps-forest-detail.patch",
+      "sha256": "c1f224c214968ccc13ab99e0f8f50c9f76307a6987d5d3ab7376387d890d09ec",
+      "paths": [
+        "harness/src/lib.rs",
+        "harness/src/shaders/common.wgsl",
+        "harness/src/techniques/forest/light.wgsl",
+        "harness/src/techniques/near/temporal.wgsl",
+        "harness/src/techniques/tz_forest.rs"
+      ],
+      "purpose": "Use the baked PGMaps leaf mask and matte response, resolve dry banks and rain, and bound upright SISC v2 instances separately by width and height.",
+      "removeWhen": "Upstream exposes equivalent material and weather controls and bounds independently scaled upright plants."
     }
   ],
   "overlay": [
@@ -181,24 +194,24 @@
       "file": "overlay/pgmaps/pgmaps-engine.js",
       "target": "pgmaps/pgmaps-engine.js",
       "mode": "100644",
-      "sha256": "7e0d1bfe2d1c24606ceb3924f55524b755cd6f5892b93acb1581c635b649f1ec",
-      "blob": "8c6dbc5ec9e28560e563cebb6688ad9f90acbae1",
+      "sha256": "c4512b548d065dd115a77eb66ccc8b3e3f449038da4cff2daa148009773d08e1",
+      "blob": "f129538fabdac4f0c9950f3b418a17eaf57df4ee",
       "bootstrapSourceUrl": "https://github.com/ahzs645/SmartImposter-WebGPU/blob/19e2a3a70dec8f2d46e327bfc4c68c15e039cb28/pgmaps/pgmaps-engine.js"
     },
     {
       "file": "overlay/pgmaps/scene.mjs",
       "target": "pgmaps/scene.mjs",
       "mode": "100644",
-      "sha256": "cc5643acd58eb48e5528407654607923d083143f6bef3e94e3cfe9ef1dd3c6a1",
-      "blob": "70ad99ae03992dab199d392d3924f4d20d26ce2f",
+      "sha256": "145d88f834887fa6a1b39ae12641fbcb00d96f17e11da6691905a2862713bf5e",
+      "blob": "bba208d677f35ad1c8429e130423a33021c4f712",
       "bootstrapSourceUrl": "https://github.com/ahzs645/SmartImposter-WebGPU/blob/19e2a3a70dec8f2d46e327bfc4c68c15e039cb28/pgmaps/scene.mjs"
     },
     {
       "file": "overlay/pgmaps/scene.test.mjs",
       "target": "pgmaps/scene.test.mjs",
       "mode": "100644",
-      "sha256": "46d5d11a3ef87bcbcbeda6b2bdc782bf6d57d461b2cca342913d291565c4fd56",
-      "blob": "afb1c3dc67db0353bf9c40de646c0c3d922cbfcd",
+      "sha256": "c103f1311b85df1da40778735787b153ad6bd0a581d92bab754bfa5936bacfcd",
+      "blob": "3cb2e8df4044819a4937baab0e22d30b71227252",
       "bootstrapSourceUrl": "https://github.com/ahzs645/SmartImposter-WebGPU/blob/19e2a3a70dec8f2d46e327bfc4c68c15e039cb28/pgmaps/scene.test.mjs"
     },
     {
