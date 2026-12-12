@@ -1,0 +1,376 @@
+diff --git a/harness/src/env.rs b/harness/src/env.rs
+index 87719c7..66ede66 100644
+--- a/harness/src/env.rs
++++ b/harness/src/env.rs
+@@ -202,6 +202,7 @@ impl Environment {
+             multiview_mask: None,
+         });
+         pass.set_bind_group(0, &self.bind, &[]);
++        ctx.active_view(&mut pass);
+         pass.set_pipeline(&self.sky);
+         pass.draw(0..3, 0..1);
+         pass.set_pipeline(&self.ground);
+diff --git a/harness/src/gpu.rs b/harness/src/gpu.rs
+index bcdf2cc..3916b9a 100644
+--- a/harness/src/gpu.rs
++++ b/harness/src/gpu.rs
+@@ -352,6 +352,14 @@ pub struct Ctx {
+ }
+
+ impl Ctx {
++    pub fn active_view(&self, pass: &mut wgpu::RenderPass<'_>) {
++        let t = &self.targets;
++        if (t.width, t.height) != (t.depth.width(), t.depth.height()) {
++            pass.set_viewport(0.0, 0.0, t.width as f32, t.height as f32, 0.0, 1.0);
++            pass.set_scissor_rect(0, 0, t.width, t.height);
++        }
++    }
++
+     /// A shader module from WGSL source with shaders/common.wgsl in front of it: the `Frame`
+     /// block's type, the sky, the haze, the plant lighting and the octahedral mappings.
+     pub fn shader(&self, label: &str, source: &str) -> wgpu::ShaderModule {
+diff --git a/harness/src/lib.rs b/harness/src/lib.rs
+index 7f022a9..efda070 100644
+--- a/harness/src/lib.rs
++++ b/harness/src/lib.rs
+@@ -291,6 +291,35 @@ impl Harness {
+         Ok(n)
+     }
+
++    /// Conservative free travel before the first possible near mesh. This
++    /// mirrors the sphere rejection in Meshes::gather with the PGMaps 50+6 m
++    /// mesh band. Only used with the default LOD and a static scene.
++    pub fn mesh_clearance(&self, x: f32, y: f32, z: f32) -> f32 {
++        let Some(s) = self.scene.as_ref() else { return 0.0 };
++        let mut clearance = f32::INFINITY;
++        let mut visit = |i, pos: [f32; 3], scale: f32, data| {
++            let v = &self.variants[pack::variant_of(data)];
++            let extent = scale.max(s.width_scale(i, scale));
++            let reach = 56.0 * v.lod_scale + 2.0 * v.radius * extent + 2.0;
++            let d = glam::Vec3::from(pos).distance(glam::Vec3::new(x, y, z));
++            clearance = clearance.min(d - reach);
++        };
++        for (i, p) in s.upright().iter().enumerate() {
++            visit(i, p.pos, p.scale, p.data);
++        }
++        for (i, p) in s.tilted().iter().enumerate() {
++            visit(s.upright().len() + i, p.pos, p.scale, p.data);
++        }
++        clearance
++    }
++
++    pub fn refresh_meshes(&mut self) -> Result<(), JsValue> {
++        let entry = techniques::find("forest").ok_or_else(|| js_err("no forest technique"))?;
++        if self.technique.is_none() { return Err(js_err("no active forest")); }
++        self.build_forest(entry);
++        Ok(())
++    }
++
+     /// Trees (plants of kind tree) and all plants of the loaded scene.
+     pub fn scene_counts(&self) -> Vec<u32> {
+         self.scene.as_ref().map_or(vec![0, 0], |s| vec![s.trees as u32, s.plant_count() as u32])
+@@ -319,6 +348,16 @@ impl Harness {
+         Ok(())
+     }
+
++    /// Replace the stand without sending the fixed ground mask back over the JS bridge.
++    pub fn update_instances(&mut self, bytes: Vec<u8>) -> Result<(), JsValue> {
++        let entry = techniques::find("forest").ok_or_else(|| js_err("no forest technique"))?;
++        if self.environment.is_none() { return Err(js_err("no active environment")); }
++        let scene = self.scene.as_mut().ok_or_else(|| js_err("no active scene"))?;
++        scene.replace_instances(bytes).map_err(js_err)?;
++        self.build_forest(entry);
++        Ok(())
++    }
++
+     fn build_forest(&mut self, entry: &'static techniques::Entry) {
+         let (terrain, scene, atlases) = (self.terrain.as_ref().unwrap(), self.scene.as_ref().unwrap(), self.atlases.as_ref().unwrap());
+         let world = techniques::World { variants: &self.variants, terrain, scene, atlases, atlas_files: &self.atlas_files };
+@@ -333,6 +372,23 @@ impl Harness {
+         self.terrain.as_ref().map_or(0.0, |t| t.surface_at(x, z))
+     }
+
++    /// Keep the physical attachments and forest resident. Only the top left
++    /// rectangle participates in rendering and readback while navigating.
++    pub fn set_motion(&mut self, moving: bool) {
++        let (mut w, mut h) = (self.surface_config.width, self.surface_config.height);
++        if moving {
++            w = w.div_ceil(2);
++            h = h.div_ceil(2);
++        }
++        if (self.ctx.targets.width, self.ctx.targets.height) != (w, h) {
++            self.ctx.targets.width = w;
++            self.ctx.targets.height = h;
++            self.frame_index = 0;
++            self.last = None;
++            self.still = 0;
++        }
++    }
++
+     /// Draw one frame from the camera at (x, y, z), yaw and pitch in degrees. Returns the CPU
+     /// time spent in this call (ms).
+     pub fn frame(&mut self, x: f32, y: f32, z: f32, yaw: f32, pitch: f32) -> Result<f64, JsValue> {
+diff --git a/harness/src/pack.rs b/harness/src/pack.rs
+index 430eab6..062b129 100644
+--- a/harness/src/pack.rs
++++ b/harness/src/pack.rs
+@@ -263,6 +263,9 @@ pub fn seed_of(data: u32) -> u32 {
+ /// A benchmark forest: the desktop engine's own, grown to one radius.
+ pub struct Scene {
+     bytes: Vec<u8>,
++    // The first compact update takes ownership of the original allocation.
++    // Retain its mask at the original offset regardless of later stem counts.
++    fixed_mask: Option<(Vec<u8>, usize)>,
+     /// plants of kind tree (they come first among the upright ones)
+     pub trees: usize,
+     upright: usize,
+@@ -302,7 +305,21 @@ impl Scene {
+         if (b.as_ptr() as usize) % 4 != 0 {
+             return Err("scene bytes are not 4-byte aligned".into());
+         }
+-        Ok(Scene { bytes, trees, upright, tilted, forest_radius, far_res, widths })
++        Ok(Scene { bytes, fixed_mask: None, trees, upright, tilted, forest_radius, far_res, widths })
++    }
++
++    /// A tile update has SISC v2 records and widths, and zero mask resolution.
++    /// Validate before changing the resident scene so a bad batch is atomic.
++    pub fn replace_instances(&mut self, bytes: Vec<u8>) -> Result<(), String> {
++        let mut next = Self::parse(bytes)?;
++        if next.far_res != 0 || !next.has_widths() || next.forest_radius != self.forest_radius {
++            return Err("tile update must preserve the loaded ground".into());
++        }
++        let offset = SCENE_HEADER + self.upright * 24 + self.tilted * 32;
++        next.fixed_mask = self.fixed_mask.take().or_else(|| Some((std::mem::take(&mut self.bytes), offset)));
++        next.far_res = self.far_res;
++        *self = next;
++        Ok(())
+     }
+
+     /// PGMaps stores an independent horizontal scale after the common pack's mask.
+@@ -331,7 +348,10 @@ impl Scene {
+     /// The far ground mask, `far_res`^2 RGBA8 over the whole terrain (world.rs far_mask): R canopy
+     /// cover inside the grown forest, G moisture, B dryness, A forest site density beyond it.
+     pub fn far_mask(&self) -> &[u8] {
+-        let o = SCENE_HEADER + self.upright * 24 + self.tilted * 32;
+-        &self.bytes[o..o + self.far_res * self.far_res * 4]
++        let (bytes, o) = match &self.fixed_mask {
++            Some((bytes, start)) => (bytes, *start),
++            None => (&self.bytes, SCENE_HEADER + self.upright * 24 + self.tilted * 32),
++        };
++        &bytes[o..o + self.far_res * self.far_res * 4]
+     }
+ }
+diff --git a/harness/src/shaders/present.wgsl b/harness/src/shaders/present.wgsl
+index 0b90435..523d301 100644
+--- a/harness/src/shaders/present.wgsl
++++ b/harness/src/shaders/present.wgsl
+@@ -18,5 +18,10 @@ fn vs_present(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+ @fragment
+ fn fs_present(@builtin(position) pos: vec4f) -> PresentOut {
+     let c = vec4f(display(frame, textureLoad(hdr, vec2i(pos.xy), 0).rgb), 1.0);
++    let full = vec2f(textureDimensions(hdr));
++    if (any(frame.size.xy != full)) {
++        let q = vec2i(pos.xy * frame.size.xy / full);
++        return PresentOut(vec4f(display(frame, textureLoad(hdr, q, 0).rgb), 1.0), c);
++    }
+     return PresentOut(c, c);
+ }
+diff --git a/harness/src/techniques/forest/light.wgsl b/harness/src/techniques/forest/light.wgsl
+index 3f05571..feec838 100644
+--- a/harness/src/techniques/forest/light.wgsl
++++ b/harness/src/techniques/forest/light.wgsl
+@@ -158,7 +158,9 @@ fn fs(@builtin(position) fc: vec4f) -> Lit {
+     let E = sun_color(frame);
+     let id = textureLoad(g3, px, 0).xy;
+     let kind = id.y & 15u;
+-    let w_trace = traced_share(t);
++    // During travel blend into the existing stand lighting model.
++    let travel = fu.jit.z * smoothstep(350.0, 1000.0, t);
++    let w_trace = traced_share(t) * (1.0 - travel);
+     let shadows_on = fu.shadow.w > 0.5;
+     var out: Lit;
+
+@@ -214,7 +216,9 @@ fn fs(@builtin(position) fc: vec4f) -> Lit {
+                         let so = world + n * (min(0.003, t * 2e-3) + t * 1.5e-4 + 1.5e-5);
+                         s_trace = trace_grid(so);
+                     }
+-                    if (w_trace < 1.0) {
++                    if (travel > 0.0) {
++                        s_canopy = ff.ground_sun;
++                    } else if (w_trace < 1.0) {
+                         let o = world + L * (0.05 + t * 2e-4) + vec3f(0.0, 0.05, 0.0);
+                         s_canopy = canopy_march(o, L) * hazel_march(o, L, t);
+                         s_canopy = mix(s_canopy, ff.ground_sun, smoothstep(cu.opt2.z, cu.opt2.w, t));
+@@ -305,7 +309,9 @@ fn fs(@builtin(position) fc: vec4f) -> Lit {
+             }
+             s_trace = trace_grid(so);
+         }
+-        if (w_trace < 1.0) {
++        if (travel > 0.0) {
++            s_canopy = far_forest(world, vec3f(0.0, 1.0, 0.0), -d, 1.0).crown_lit;
++        } else if (w_trace < 1.0) {
+             // technique `canopy`'s plant shadow: the ray starts a tenth of the crown's width
+             // towards the sun (its own crown is in the height map), and far away hands over to
+             // the model's sunlit share of a crown in the stand
+diff --git a/harness/src/techniques/forest/near.rs b/harness/src/techniques/forest/near.rs
+index add5692..55c2e50 100644
+--- a/harness/src/techniques/forest/near.rs
++++ b/harness/src/techniques/forest/near.rs
+@@ -248,7 +248,15 @@ impl Meshes {
+         let mut species: Vec<(f32, f32)> = Vec::new();
+         let mut mesh_bytes = 0usize;
+         let mut species_tex: std::collections::HashMap<String, wgpu::BindGroup> = std::collections::HashMap::new();
++        // PGMaps' procedural pack always uses brightness 1 and translucency 0.33.
++        let deferred = js_sys::Reflect::get(&js_sys::global(), &JsValue::from_str("siDeferNear"))
++            .ok().and_then(|v| v.as_bool()).unwrap_or(false);
+         for (vi, v) in world.variants.iter().enumerate() {
++            if deferred {
++                meshes.push(None);
++                species.push((1.0, 0.33));
++                continue;
++            }
+             let file = match data::fetch_sync(&format!("{base}near_{vi:02}.bin")) {
+                 Ok(f) => f,
+                 Err(e) => {
+diff --git a/harness/src/techniques/near/temporal.rs b/harness/src/techniques/near/temporal.rs
+index b224b5b..cd9b719 100644
+--- a/harness/src/techniques/near/temporal.rs
++++ b/harness/src/techniques/near/temporal.rs
+@@ -231,6 +231,7 @@ impl Temporal {
+                 occlusion_query_set: None,
+                 multiview_mask: None,
+             });
++            ctx.active_view(&mut pass);
+             pass.set_pipeline(&self.pipeline);
+             pass.set_bind_group(0, &self.binds[self.flip], &[]);
+             pass.draw(0..3, 0..1);
+diff --git a/harness/src/techniques/tf_far.rs b/harness/src/techniques/tf_far.rs
+index f9f7028..a41608e 100644
+--- a/harness/src/techniques/tf_far.rs
++++ b/harness/src/techniques/tf_far.rs
+@@ -1334,7 +1334,7 @@ impl Pyramid {
+     /// Half the picture's size at its first level, down to one texel.
+     fn new(ctx: &Ctx) -> Self {
+         let d = &ctx.device;
+-        let (w, h) = (ctx.targets.width / 2, ctx.targets.height / 2);
++        let (w, h) = ((ctx.targets.width / 2).max(1), (ctx.targets.height / 2).max(1));
+         let levels = 32 - w.max(h).leading_zeros();
+         let texture = d.create_texture(&wgpu::TextureDescriptor {
+             label: Some("far depth pyramid"),
+@@ -1548,7 +1548,8 @@ impl Technique for Far {
+         let copy_depth = |enc: &mut wgpu::CommandEncoder| {
+             // Texture copies require rows padded to 256 bytes. Keep the fast copy on
+             // aligned widths and initialise the same compact buffer by compute otherwise.
+-            if width * 4 % wgpu::COPY_BYTES_PER_ROW_ALIGNMENT != 0 {
++            if width != ctx.targets.depth.width() || height != ctx.targets.depth.height()
++                || width * 4 % wgpu::COPY_BYTES_PER_ROW_ALIGNMENT != 0 {
+                 let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                     label: Some("far depth from texture"), timestamp_writes: ctx.timer.compute("far depth copy"),
+                 });
+diff --git a/harness/src/techniques/tf_far_cull.wgsl b/harness/src/techniques/tf_far_cull.wgsl
+index c683a5f..7b5b73b 100644
+--- a/harness/src/techniques/tf_far_cull.wgsl
++++ b/harness/src/techniques/tf_far_cull.wgsl
+@@ -37,12 +37,15 @@ fn occluded(lo: vec3f, hi: vec3f) -> bool {
+         mx = max(mx, uv);
+         zmax = max(zmax, n.z);
+     }
+-    let dims = vec2f(textureDimensions(pyramid, 0));
++    let dims = frame.size.xy * 0.5;
+     let a = clamp(mn, vec2f(0.0), vec2f(1.0)) * dims;
+     let b = clamp(mx, vec2f(0.0), vec2f(1.0)) * dims;
+     let ext = max(b.x - a.x, b.y - a.y);
+     let level = clamp(i32(ceil(log2(max(ext, 1.0)))), 0, i32(textureNumLevels(pyramid)) - 1);
+     let ld = vec2i(textureDimensions(pyramid, level));
++    // At an odd edge a mip can lack the final source row or column.
++    // A partial bound must never become positive evidence of occlusion.
++    if (any((vec2i(b) >> vec2u(u32(level))) >= ld)) { return false; }
+     let p0 = clamp(vec2i(a) >> vec2u(u32(level)), vec2i(0), ld - 1);
+     let p1 = clamp(vec2i(b) >> vec2u(u32(level)), vec2i(0), ld - 1);
+     if (p1.x - p0.x > 1 || p1.y - p0.y > 1) { return false; }
+diff --git a/harness/src/techniques/tz_forest.rs b/harness/src/techniques/tz_forest.rs
+index b615877..0fdd304 100644
+--- a/harness/src/techniques/tz_forest.rs
++++ b/harness/src/techniques/tz_forest.rs
+@@ -510,6 +510,7 @@ fn section(src: &str, from: &str, to: &str) -> String {
+ }
+
+ pub struct Forest {
++    travel_shadows: bool,
+     cfg: Config,
+     temporal: Temporal,
+     fu_buf: wgpu::Buffer,
+@@ -563,7 +564,8 @@ impl Forest {
+         // stand-in for the nearer trees, no jitter of its own: the temporal pass moves the picture)
+         let t0 = now();
+         let thin = if cfg.thin { format!(",thin:prefix,sched:ramp,tbase:{},tnear:{}", cfg.d0, cfg.d1) } else { String::new() };
+-        let mut far = Far::with_text(ctx, world, &format!("mid:0,noise:white,jit:0,hand:{},xf:{}{thin}", cfg.hand, cfg.xf));
++        let occlusion = if near_data::url_param("hiz").as_deref() == Some("1") { ",cull:hiz" } else { "" };
++        let mut far = Far::with_text(ctx, world, &format!("mid:0,noise:white,jit:0,hand:{},xf:{}{thin}{occlusion}", cfg.hand, cfg.xf));
+         far.skip_resolve = true;
+         facts.push(("far build ms".into(), now() - t0));
+         let far_capable = far.far_capable.clone();
+@@ -903,6 +905,7 @@ impl Forest {
+             thin: [if cfg.thin { 1.0 } else { 0.0 }, cfg.d0, cfg.d1, 0.0],
+         };
+         Forest {
++            travel_shadows: near_data::url_param("travelShadows").as_deref() == Some("1"),
+             cfg,
+             temporal,
+             fu_buf,
+@@ -931,10 +934,13 @@ impl Forest {
+ impl Technique for Forest {
+     fn render(&mut self, ctx: &Ctx, world: &World, frame: &FrameInfo, enc: &mut wgpu::CommandEncoder) {
+         // ---- the temporal pass moves the whole picture by this frame's offset
++        if frame.index == 0 { self.temporal.reset(); }
+         let j = self.temporal.begin(ctx, frame);
+         // (a point at pixel q appears at q + (j.x, -j.y): this frame's ray through a pixel centre
+         // p is the unmoved ray through p + (-j.x, j.y))
+-        self.fu.jit = [-j.x, j.y, 0.0, 0.0];
++        let t = &ctx.targets;
++        let travel = self.travel_shadows && (t.width != t.depth.width() || t.height != t.depth.height());
++        self.fu.jit = [-j.x, j.y, if travel { 1.0 } else { 0.0 }, 0.0];
+         ctx.queue.write_buffer(&self.fu_buf, 0, bytemuck::bytes_of(&self.fu));
+         if frame.still == 0 {
+             self.meshes.gather(ctx, world, frame, self.cfg.lod, self.cfg.band, self.cfg.k);
+@@ -952,6 +958,7 @@ impl Technique for Forest {
+                 occlusion_query_set: None,
+                 multiview_mask: None,
+             });
++            ctx.active_view(&mut pass);
+             self.meshes.draw(&mut pass);
+         }
+
+@@ -979,7 +986,7 @@ impl Technique for Forest {
+         };
+         self.marched = 0;
+         self.passes = 0;
+-        let size = wgpu::Extent3d { width: ctx.targets.width, height: ctx.targets.height, depth_or_array_layers: 1 };
++        let size = wgpu::Extent3d { width: ctx.targets.depth.width(), height: ctx.targets.depth.height(), depth_or_array_layers: 1 };
+         for g in 0..edges.len() - 1 {
+             let run = &self.draws[edges[g]..edges[g + 1]];
+             if run.is_empty() {
+@@ -998,6 +1005,7 @@ impl Technique for Forest {
+                 occlusion_query_set: None,
+                 multiview_mask: None,
+             });
++            ctx.active_view(&mut pass);
+             pass.set_bind_group(0, &self.march_bind, &[]);
+             pass.set_vertex_buffer(0, self.march_instances.slice(..));
+             pass.set_vertex_buffer(1, self.march_plants.slice(..));
+@@ -1027,6 +1035,7 @@ impl Technique for Forest {
+                 occlusion_query_set: None,
+                 multiview_mask: None,
+             });
++            ctx.active_view(&mut pass);
+             pass.set_pipeline(&self.far_gbuf);
+             pass.set_bind_group(0, &self.far.bind0, &[]);
+             pass.set_bind_group(1, &self.far.bind_draw[0], &[]);
+@@ -1043,6 +1052,7 @@ impl Technique for Forest {
+                 occlusion_query_set: None,
+                 multiview_mask: None,
+             });
++            ctx.active_view(&mut pass);
+             pass.set_pipeline(&self.light);
+             for (k, b) in self.light_binds.iter().enumerate() {
+                 pass.set_bind_group(k as u32, b, &[]);

@@ -1,11 +1,43 @@
 import init, { Harness, take_errors, unbrotli } from './pkg/si_web_harness.js'
-import { encodeForest, lightFor, prepareScene } from './scene.mjs'
+import { applyTileUpdates, encodeInstanceUpdate, encodeForest, lightFor, prepareScene } from './scene.mjs'
 
 const ENGINE = 'smartimposter'
 const CAPABILITIES = ['packed-arrays', 'packed-arrays-v2', 'stand-components-v1', 'stand-fields-v1',
   'live-tree-tiles-v1', 'tree-tile-route-v1', 'viewing-gap-v1', 'render-options-v1', 'bc-species-v1']
 const TECHNIQUE = 'forest'
 const MAX_PIXELS = 1_300_000
+const options = new URL(import.meta.url).searchParams
+const automatic = !options.has('full')
+const IDLE_MS = 300
+let moving = false, idleTimer
+function resetMotion() {
+  clearTimeout(idleTimer)
+  moving = false
+}
+function samePose(a, b) {
+  return a && b && a.position.every((v, i) => v === b.position[i]) &&
+    a.bearingDegrees === b.bearingDegrees && a.pitchDegrees === b.pitchDegrees &&
+    (a.rollDegrees ?? 0) === (b.rollDegrees ?? 0)
+}
+function move() {
+  moving = true
+  clearTimeout(idleTimer)
+  idleTimer = setTimeout(() => {
+    moving = false
+    changed()
+  }, IDLE_MS)
+}
+let loadNear, nearPromise, readyFiles, clearance
+function needsNear(lens) {
+  if (!globalThis.siDeferNear || readyFiles) return false
+  if (requestedScene.liveTreeTiles || options.get('eager') === '1' || (options.has('fo') && options.get('fo') !== 'hand:4')) return true
+  const [x, n, y] = lens.position
+  if (clearance && Math.hypot(x - clearance.x, n - clearance.n, y - clearance.y) < clearance.free) return false
+  // Leave a 40 m prefetch band. Recheck halfway through the remaining safe distance.
+  const free = harness.mesh_clearance(x, y, -n) - 40
+  clearance = { x, n, y, free: free / 2 }
+  return free <= 0
+}
 const SETTLE_SAMPLES = 16
 const clamp = (x, a, b) => Math.min(b, Math.max(a, x))
 const assetUrl = (name) => new URL('assets/' + name, import.meta.url)
@@ -37,18 +69,24 @@ async function loadAssets(harness) {
   harness.load_plants(await load('plants.bin'), TECHNIQUE)
   const flatMaterial = Uint8Array.of(83, 73, 84, 88, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
   globalThis.siFiles = new Map()
-  if (asset.files['spray.bin']) globalThis.siFiles.set('packs/pgmaps/spray.bin', await load('spray.bin'))
-  // Two variants at a time keep the browser from holding every decompressed atlas on the JS heap.
-  for (let group = 0; group < asset.variants.length; group += 2) {
-    await Promise.all(asset.variants.slice(group, group + 2).map(async (variant, offset) => {
-      const index = group + offset
-      const tag = String(index).padStart(2, '0')
-      const [atlas, mesh] = await Promise.all([load('atlas_' + tag + '.bin'), load('near_' + tag + '.bin')])
-      harness.load_atlas(index, atlas)
-      globalThis.siFiles.set('packs/pgmaps/near_' + tag + '.bin', mesh)
-      globalThis.siFiles.set('packs/pgmaps/tex_' + variant.id + '.bin', flatMaterial)
-    }))
+  globalThis.siDeferNear = true
+  async function variants(read) {
+    // Limit concurrent decompression to two variants.
+    for (let group = 0; group < asset.variants.length; group += 2) {
+      await Promise.all(asset.variants.slice(group, group + 2).map((v, i) =>
+        read(v, group + i, String(group + i).padStart(2, '0'))))
+    }
   }
+  loadNear = async () => {
+    const files = new Map()
+    if (asset.files['spray.bin']) files.set('packs/pgmaps/spray.bin', await load('spray.bin'))
+    await variants(async (v, i, tag) => {
+      files.set('packs/pgmaps/near_' + tag + '.bin', await load('near_' + tag + '.bin'))
+      files.set('packs/pgmaps/tex_' + v.id + '.bin', flatMaterial)
+    })
+    return files
+  }
+  await variants(async (v, i, tag) => harness.load_atlas(i, await load('atlas_' + tag + '.bin')))
   return asset
 }
 
@@ -62,7 +100,7 @@ let scheduled = false, rendering = false, failed = false
 
 function schedule() {
   if (failed || scheduled || rendering || !harness || !camera || !requestedScene) return
-  if (samples >= SETTLE_SAMPLES && renderedRevision === revision) return
+  if (samples >= (moving ? 1 : SETTLE_SAMPLES) && renderedRevision === revision) return
   scheduled = true
   self.requestAnimationFrame((now) => {
     scheduled = false
@@ -99,16 +137,6 @@ function shapeOf(lens) {
   }
 }
 
-function applyTiles(batch) {
-  const next = new Map(tiles)
-  for (const key of batch.remove ?? []) next.delete(key)
-  for (const tile of batch.add ?? []) {
-    const detail = scene.tileTrees(tile.data, batch.fields, batch.species)
-    next.set(tile.x + '/' + tile.y, detail)
-  }
-  return next
-}
-
 async function draw(now) {
   rendering = true
   try {
@@ -119,7 +147,9 @@ async function draw(now) {
     const shape = shapeOf(lens)
     const resize = !frameShape || frameShape.width !== shape.width || frameShape.height !== shape.height || frameShape.fov !== shape.fov
     const newScene = scene?.scene !== requestedScene
+    if (resize || newScene) harness.set_motion(false)
     if (newScene) {
+      clearance = null
       trace('prepare scene', { generation: requestedScene.liveTreeTiles?.generation })
       scene = prepareScene(requestedScene, asset.variants)
       tiles = new Map()
@@ -129,23 +159,28 @@ async function draw(now) {
       trace('prepared scene', { stems: bufferedForest.count })
     }
 
-    let batch = pendingTiles?.generation === scene.scene.liveTreeTiles?.generation ? pendingTiles : null
+    const batches = (pendingTiles ?? []).filter(b => b.generation === scene.scene.liveTreeTiles?.generation)
     pendingTiles = null
-    if (batch) {
-      const next = applyTiles(batch)
-      let forest
-      try {
-        forest = encodeForest(scene, next)
-      } catch (error) {
-        if (!(error instanceof RangeError)) throw error
-        send('pgmaps-tree-tiles-applied', { generation: batch.generation, error: error.message })
-        batch = null
-      }
-      if (forest) {
-        if (resize || newScene) harness.load_scene(forest.bytes)
-        else harness.update_forest(forest.bytes)
-        tiles = next
-        bufferedForest = forest
+    let batchError
+    if (batches.length) {
+      const next = applyTileUpdates(scene, tiles, batches)
+      if (next !== tiles) {
+        let forest
+        try {
+          forest = resize || newScene ? encodeForest(scene, next) : encodeInstanceUpdate(scene, next)
+        } catch (error) {
+          if (!(error instanceof RangeError)) throw error
+          batchError = error.message
+        }
+        if (forest) {
+          if (resize || newScene) harness.load_scene(forest.bytes)
+          else {
+            harness.set_motion(false)
+            harness.update_instances(forest.bytes)
+          }
+          tiles = next
+          bufferedForest = forest
+        }
       }
     }
     if (resize) {
@@ -159,7 +194,32 @@ async function draw(now) {
       harness.set_weather(lighting.cloud, lighting.snow, lighting.extinction, lighting.wind, lighting.viaLook, lighting.wetGround)
       appliedEnvironment = environment
     }
+    // A drive starts with meshes. During descent from a static aerial
+    // scene, keep drawing impostors until the complete set is ready.
+    if (needsNear(lens)) {
+      if (newScene) {
+        nearPromise ??= loadNear()
+        readyFiles = await nearPromise
+      } else if (!nearPromise) {
+        nearPromise = loadNear()
+        nearPromise.then(files => {
+          readyFiles = files
+          changed()
+        }).catch(reportError)
+      }
+    }
+    const refresh = !!readyFiles
+    if (refresh) {
+      globalThis.siFiles = readyFiles
+      globalThis.siDeferNear = false
+      readyFiles = null
+      harness.set_motion(false)
+    }
+    if (newScene) globalThis.siLiveTiles = !!scene.scene.liveTreeTiles
     if (newScene || resize) harness.start(TECHNIQUE)
+    else if (refresh) harness.refresh_meshes()
+    const inMotion = moving
+    harness.set_motion(inMotion)
     const gap = lens.viewingGap
     harness.set_viewing_gap(gap?.bearingDegrees ?? 0, gap?.halfAngleDegrees ?? 0, gap?.lengthMeters ?? 0)
     const [east, north, height] = lens.position
@@ -185,13 +245,16 @@ async function draw(now) {
     }
     frameShape = shape
     if (newScene) send('pgmaps-engine-ready', { generation: scene.scene.liveTreeTiles?.generation, version: asset.version })
-    if (batch) send('pgmaps-tree-tiles-applied', { generation: batch.generation })
-    if (newScene || batch || now - lastStatsAt >= 850) {
+    for (const batch of batches) send('pgmaps-tree-tiles-applied', { generation: batch.generation, error: batchError })
+    if (newScene || batches.length || now - lastStatsAt >= 850) {
       const stats = JSON.parse(harness.stats())
       send('pgmaps-engine-stats', {
         drawn: stats['instances marched'], total: bufferedForest.count, detailed: bufferedForest.detailed,
+        marchCandidates: stats['march candidates'],
+        residentUpdates: stats['resident forest updates'],
         treeTiles: { count: tiles.size }, meshes: stats['mesh plants'], march: stats['instances marched'],
         far: stats['far items drawn (64 records each)'], farRecords: stats['far records'],
+        moving: inMotion, nearLoaded: !globalThis.siDeferNear, samples,
         gpuMs, frameMs: frameTime / frames,
         sun: lighting.sun, version: asset.version,
       })
@@ -221,11 +284,19 @@ async function receive(data) {
       viewport = data.viewport
       break
     case 'pgmaps-scene':
+      resetMotion()
       requestedScene = data.scene
       camera = requestedScene?.camera
       pendingTiles = null
       break
     case 'pgmaps-camera':
+      if (samePose(camera, data)) {
+        if (camera.verticalFovDegrees === data.verticalFovDegrees &&
+          camera.projection?.aspectRatio === data.projection?.aspectRatio &&
+          camera.viewingGap?.bearingDegrees === data.viewingGap?.bearingDegrees &&
+          camera.viewingGap?.halfAngleDegrees === data.viewingGap?.halfAngleDegrees &&
+          camera.viewingGap?.lengthMeters === data.viewingGap?.lengthMeters) return
+      } else if (automatic) move()
       camera = data
       break
     case 'pgmaps-environment':
@@ -237,7 +308,9 @@ async function receive(data) {
       break
     case 'pgmaps-tree-tiles':
       if (data.generation !== requestedScene?.liveTreeTiles?.generation) return
-      pendingTiles = data
+      if (!requestedScene?.liveTreeTiles) return
+      pendingTiles ??= []
+      pendingTiles.push(data)
       break
     default:
       return

@@ -1,0 +1,164 @@
+diff --git a/harness/src/techniques/tf_far.rs b/harness/src/techniques/tf_far.rs
+index 435761f..5b1fc2c 100644
+--- a/harness/src/techniques/tf_far.rs
++++ b/harness/src/techniques/tf_far.rs
+@@ -559,7 +559,10 @@ pub struct Far {
+     metric: Option<Metric>,
+     // counters
+     items_drawn: u32,
+-    gpu_items: Rc<RefCell<u32>>,
++    gpu_items: Rc<RefCell<[u32; 2]>>,
++    replay_limit: u32,
++    replay_capacity: u32,
++    replay_stats: bool,
+     readback: Vec<wgpu::Buffer>,
+     free: Rc<RefCell<Vec<wgpu::Buffer>>>,
+     cpu_items: Vec<u32>,
+@@ -1035,7 +1038,13 @@ impl Far {
+         let args = d.create_buffer(&wgpu::BufferDescriptor { label: Some("far dispatch"), size: 16, usage: storage | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::INDIRECT, mapped_at_creation: false });
+         let pixels = (width * height) as u64 * 4;
+         let depthbuf = d.create_buffer(&wgpu::BufferDescriptor { label: Some("far depth"), size: pixels, usage: storage | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+-        let ids = d.create_buffer(&wgpu::BufferDescriptor { label: Some("far ids"), size: pixels, usage: storage | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
++        // Reuse the inactive tail of the full-size ID buffer on reduced
++        // PGMaps frames. Other rasterisers never use this protocol.
++        let replay_limit = if world.scene.has_widths() && cfg.rast == [Rast::C2v] {
++            query_value(&query, "farReplay").and_then(|s| s.parse().ok()).unwrap_or(u32::MAX)
++        } else { 0 };
++        let replay_stats = query_value(&query, "farStats").as_deref() == Some("1");
++        let ids = d.create_buffer(&wgpu::BufferDescriptor { label: Some("far ids"), size: pixels, usage: storage | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false });
+         if cfg.cull == Cull::None {
+             let mut all: Vec<u32> = Vec::with_capacity(items_all as usize);
+             for (k, t) in tiles.iter().enumerate() {
+@@ -1275,7 +1284,10 @@ impl Far {
+             acc,
+             metric,
+             items_drawn: 0,
+-            gpu_items: Rc::new(RefCell::new(0)),
++            gpu_items: Rc::new(RefCell::new([0; 2])),
++            replay_limit,
++            replay_capacity: 0,
++            replay_stats,
+             readback: Vec::new(),
+             free: Default::default(),
+             cpu_items: Vec::new(),
+@@ -1520,7 +1532,10 @@ impl Technique for Far {
+             b.slice(..).map_async(wgpu::MapMode::Read, move |res| {
+                 if res.is_ok() {
+                     if let Ok(data) = bb.slice(..).get_mapped_range() {
+-                        *value.borrow_mut() = u32::from_le_bytes(data[..4].try_into().unwrap());
++                        *value.borrow_mut() = [
++                            u32::from_le_bytes(data[..4].try_into().unwrap()),
++                            u32::from_le_bytes(data[4..8].try_into().unwrap()),
++                        ];
+                     }
+                     bb.unmap();
+                     free.borrow_mut().push(bb);
+@@ -1532,6 +1547,12 @@ impl Technique for Far {
+             m.collect();
+         }
+
++        // One counter, then three u32s per entry. Compute from the actual
++        // extent so odd sizes, resizes and full-resolution frames are safe.
++        let pixels = width * height;
++        let spare = (self.ids.size() / 4) as u32;
++        self.replay_capacity = self.replay_limit.min(spare.saturating_sub(pixels + 1) / 3);
++
+         // ---- this frame's numbers
+         let seq = if cfg.acc > 1 { frame.still % cfg.acc } else { frame.index } % 1024;
+         let jitter = if cfg.jitter { [halton(seq + 1, 2), halton(seq + 1, 3)] } else { [0.5, 0.5] };
+@@ -1541,7 +1562,7 @@ impl Technique for Far {
+             thin: [cfg.thin_base, cfg.thin_near, cfg.thin_t, cfg.contrast],
+             quant: [self.quant[0], self.quant[1], cfg.bins as f32, (world.variants.len() * 144 * 4) as f32],
+             // Tile cutoffs were built at full resolution. The active viewport can be smaller.
+-            misc: [frame.index, 0, self.tiles.len() as u32, self.tile_scale(frame).to_bits()],
++            misc: [frame.index, self.replay_capacity, self.tiles.len() as u32, self.tile_scale(frame).to_bits()],
+             planes: std::array::from_fn(|k| frame.planes[k].to_array()),
+         };
+         ctx.queue.write_buffer(&self.far_u, 0, bytemuck::bytes_of(&u));
+@@ -1662,6 +1683,11 @@ impl Technique for Far {
+                 enc.clear_buffer(&self.ids, 0, None);
+                 raster_pass(enc, 0, &labels[0]);
+                 raster_pass(enc, 1, &labels[1]);
++                if self.replay_stats && self.replay_capacity > 0 {
++                    if let Some(b) = self.readback.last() {
++                        enc.copy_buffer_to_buffer(&self.ids, pixels as u64 * 4, b, 4, 4);
++                    }
++                }
+                 if !self.skip_resolve {
+                     resolve_pass(enc, 0, &labels[2]);
+                 }
+@@ -1710,8 +1736,10 @@ impl Technique for Far {
+     }
+
+     fn stats(&self) -> Vec<(String, f64)> {
+-        let items = if matches!(self.cfg.cull, Cull::Gpu | Cull::Hiz) { *self.gpu_items.borrow() } else { self.items_drawn };
++        let items = if matches!(self.cfg.cull, Cull::Gpu | Cull::Hiz) { self.gpu_items.borrow()[0] } else { self.items_drawn };
+         vec![
++            ("far replay capacity".into(), self.replay_capacity as f64),
++            ("far replay candidates (previous readback)".into(), if self.replay_stats { self.gpu_items.borrow()[1] as f64 } else { -1.0 }),
+             ("far records".into(), self.records as f64),
+             ("far record megabytes".into(), self.record_bytes as f64 / 1e6),
+             ("far bytes per record".into(), self.cfg.rec as f64),
+diff --git a/harness/src/techniques/tf_far_compute.wgsl b/harness/src/techniques/tf_far_compute.wgsl
+index 21f91fe..6e12a8b 100644
+--- a/harness/src/techniques/tf_far_compute.wgsl
++++ b/harness/src/techniques/tf_far_compute.wgsl
+@@ -29,6 +29,26 @@ struct PassU {
+ fn cs_raster(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) li: u32) {
+     let item_index = wg.y * 256u + wg.x;
+     if (item_index >= item_count[0]) { return; }
++    // During travel the inactive ID-buffer tail is a bounded list of
++    // (pixel, exact depth bits, key + 1). The ID clear resets the count.
++    // Both passes see the same item count. Stride so even a single item
++    // that contributes more than 64 samples visits the entire list.
++    let base = u32(frame.size.x) * u32(frame.size.y);
++    let capacity = far.misc.y;
++    if (capacity > 0u && pass_u.mode == 1u) {
++        let n = atomicLoad(&ids[base]);
++        if (n <= capacity) {
++            for (var j = item_index * 64u + li; j < n; j += item_count[0] * 64u) {
++                let at = base + 1u + j * 3u;
++                let i = atomicLoad(&ids[at]);
++                if (atomicLoad(&depthbuf[i]) == atomicLoad(&ids[at + 1u])) {
++                    atomicMax(&ids[i], atomicLoad(&ids[at + 2u]));
++                }
++            }
++            return;
++        }
++        // Overflow: ignore the entire list and repeat the original tests.
++    }
+     let item = items[item_index];
+     let tile = item & 0xFFFFu;
+     let rank = (item >> 16u) * 64u + li;
+@@ -49,7 +69,18 @@ fn cs_raster(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index)
+             let i = u32(y) * width + u32(x);
+             let bits = bitcast<u32>(hit.depth);
+             if (pass_u.mode == 0u) {
+-                atomicMax(&depthbuf[i], bits);
++                // Reverse depth only increases. A sample already behind
++                // cannot win later. Preserve ties for the original ID max.
++                let previous = atomicMax(&depthbuf[i], bits);
++                if (capacity > 0u && previous <= bits) {
++                    let index = atomicAdd(&ids[base], 1u);
++                    if (index < capacity) {
++                        let at = base + 1u + index * 3u;
++                        atomicStore(&ids[at], i);
++                        atomicStore(&ids[at + 1u], bits);
++                        atomicStore(&ids[at + 2u], key + 1u);
++                    }
++                }
+             } else if (pass_u.mode == 1u) {
+                 if (atomicLoad(&depthbuf[i]) == bits) { atomicMax(&ids[i], key + 1u); }
+             } else if (pass_u.mode == 2u) {
+diff --git a/harness/src/techniques/tf_far_core.wgsl b/harness/src/techniques/tf_far_core.wgsl
+index 3f3448f..59aaedc 100644
+--- a/harness/src/techniques/tf_far_core.wgsl
++++ b/harness/src/techniques/tf_far_core.wgsl
+@@ -40,6 +40,6 @@ struct FarU {
+     grid: vec4f,     // x tile size (m), y world x and z of the first tile's corner, z tiles per side, w records in all
+     thin: vec4f,     // x THIN_BASE (m; SCHED 1: the crown width in pixels under which trees thin), y THIN_NEAR (m), z fade fraction of the kept prefix, w contrast strength
+     quant: vec4f,    // x smallest scale, y scale step, z yaw bins of the radiance table, w mean table entries (vec4s) before the radiance table
+-    misc: vec4u,     // x the frame's random number, y -, z tiles, w -
++    misc: vec4u,     // x frame number, y replay capacity, z tiles, w tile cutoff scale
+     planes: array<vec4f, 5>,
+ }

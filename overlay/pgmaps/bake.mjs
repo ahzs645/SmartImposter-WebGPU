@@ -586,9 +586,14 @@ function downsample(src) {
       const invW = 1 / w
       const o3 = out * 3
       const a0 = i0 * 3, a1 = i1 * 3, a2 = i2 * 3, a3 = i3 * 3
-      oRgb[o3] = Math.round((rgb[a0] * c0 + rgb[a1] * c1 + rgb[a2] * c2 + rgb[a3] * c3) * invW)
-      oRgb[o3 + 1] = Math.round((rgb[a0 + 1] * c0 + rgb[a1 + 1] * c1 + rgb[a2 + 1] * c2 + rgb[a3 + 1] * c3) * invW)
-      oRgb[o3 + 2] = Math.round((rgb[a0 + 2] * c0 + rgb[a1 + 2] * c1 + rgb[a2 + 2] * c2 + rgb[a3 + 2] * c3) * invW)
+      // Image 0 stores sqrt(linear albedo). Average reflected energy,
+      // weighting by occupied area, then return to the atlas encoding.
+      // This also applies to the first reduction from the supersampled bake.
+      for (let channel = 0; channel < 3; channel++) {
+        const energy = rgb[a0 + channel] ** 2 * c0 + rgb[a1 + channel] ** 2 * c1
+          + rgb[a2 + channel] ** 2 * c2 + rgb[a3 + channel] ** 2 * c3
+        oRgb[o3 + channel] = Math.round(Math.sqrt(energy * invW))
+      }
       // Average 3D normal vectors directly so |mean n| preserves true normal spread across mips.
       oNrm[o3] = Math.round((nrm[a0] * c0 + nrm[a1] * c1 + nrm[a2] * c2 + nrm[a3] * c3) * invW)
       oNrm[o3 + 1] = Math.round((nrm[a0 + 1] * c0 + nrm[a1 + 1] * c1 + nrm[a2 + 1] * c2 + nrm[a3 + 1] * c3) * invW)
@@ -856,4 +861,4 @@ export async function bakePack({ models, spray }, directory, version) {
 // The model's prepared shape and its 144 views, for trials that measure a candidate model's
 // coverage against PGMaps' own (docs/forestry-visual-tools-trial/smartimposter-ez-tree-pine.md
 // in PGMaps). The bake above is the only path to a published view.
-export { shape, views }
+export { shape, views, downsample }

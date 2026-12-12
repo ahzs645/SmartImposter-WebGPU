@@ -656,14 +656,20 @@ function grassCarpet(scene, terrain, mask, byName, region) {
           const d = distance(x, y)
           if (d <= inner || d > outer || (route.length >= 2 && d < ROAD_CLEAR_METRES)) continue
           const m = maskIndex(mask, x, y)
-          const share = grassShare(mask.data[m + 1], mask.data[m] / 255, (mask.data[m + 2] / 255) * 20, region.dryness)
+          const cover = mask.data[m + 1]
+          const closure = mask.data[m] / 255
+          const share = grassShare(cover, closure, (mask.data[m + 2] / 255) * 20, region.dryness)
           if (random(col, row, 0x7e41 + salt) >= share) continue
           const z = terrain.coverage(x, y)
           if (!finite(z)) continue
+          // A forest understory has low tufts and bare patches between
+          // taller clumps. Leave the meadow and cutblock succession intact.
+          const patch = random(Math.floor((xOrigin + x) / 5), Math.floor((yOrigin + y) / 5), 0x78ba)
+          const vigour = cover <= 1 ? (0.48 + 0.52 * patch) * (1 - 0.32 * closure) : 1
           patches.push({
             x, y, z,
-            height: model.height * (0.75 + 0.5 * random(col, row, 0x1b03 + salt)),
-            width: model.width * (0.8 + 0.45 * random(col, row, 0x2e57 + salt)),
+            height: model.height * vigour * (0.75 + 0.5 * random(col, row, 0x1b03 + salt)),
+            width: model.width * Math.sqrt(vigour) * (0.8 + 0.45 * random(col, row, 0x2e57 + salt)),
             tone: random(col, row, 0x4f11 + salt),
             variant: model,
             yaw: treeYaw(x, y, scene.origin),
@@ -677,13 +683,101 @@ function grassCarpet(scene, terrain, mask, byName, region) {
   return patches
 }
 
+// The normal export already carries slash piles. Add loose wood only for
+// young, explicitly clearcut openings. Preserve authored treatment layouts.
+// Use the mask as a cheap reject, then the rings themselves: an 8 km skyline
+// can put a whole road or a retention island inside a single mask texel.
+function cutSites(scene, mask, distance, corridor) {
+  if (!scene.openings?.length || numbers(scene.treated?.data).length) return null
+  const polygons = []
+  function add(rings, cut) {
+    let west = Infinity, east = -Infinity, south = Infinity, north = -Infinity
+    for (const ring of rings) for (const [x, y] of ring) {
+      west = Math.min(west, x)
+      east = Math.max(east, x)
+      south = Math.min(south, y)
+      north = Math.max(north, y)
+    }
+    polygons.push({ west, east, south, north, rings, cut })
+  }
+  for (const opening of scene.openings) {
+    const { ageYears, retainedShare } = opening
+    add(opening.rings ?? [], retainedShare === 0 && finite(ageYears) && ageYears >= 0 && ageYears <= 6)
+  }
+  if (!polygons.some((p) => p.cut)) return null
+  for (const water of scene.water ?? []) add(water.rings ?? [], false)
+  for (const scar of scene.roadScars ?? []) add([scar.ring], false)
+  return (x, y) => {
+    const d = distance(x, y)
+    if (d > UNDERSTORY_RADIUS_METRES || (corridor && d < ROAD_CLEAR_METRES)) return false
+    if (mask.data[maskIndex(mask, x, y) + 1] !== 6) return false
+    let eligible = false
+    for (const p of polygons) {
+      if (x < p.west || x > p.east || y < p.south || y > p.north) continue
+      let inside = false
+      for (const ring of p.rings) {
+        for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+          const [ax, ay] = ring[i], [bx, by] = ring[j]
+          if ((ay > y) !== (by > y) && x < ax + (bx - ax) * (y - ay) / (by - ay)) inside = !inside
+        }
+      }
+      if (!inside) continue
+      if (!p.cut) return false
+      eligible = true
+    }
+    return eligible
+  }
+}
+
+function cutWood(x, y, z, col, row, age, site, terrain, byName, piles, origin) {
+  const choice = random(col, row, 0xb1d4)
+  if (choice > 0.72 - age * 0.08 || !site(x, y)) return null
+  const id = choice < 0.29 ? 'stump' : choice < 0.59 ? 'log' : 'debris'
+  if (id === 'debris' && !piles) return null
+  const variant = byName.get(id)
+  if (!variant) return null
+  const yaw = treeYaw(x, y, origin)
+  const size = random(col, row, 0xab09)
+  const stem = { x, y, z, variant, yaw, tone: 0.5 }
+  if (id !== 'log') {
+    const width = id === 'stump' ? 0.22 + 0.39 * size : 1.3 + 1.6 * size
+    const height = id === 'stump' ? 0.18 + 0.32 * random(col, row, 0x6911) : 0.18 * width
+    for (const [i, j] of [[-1, -1], [-1, 1], [1, -1], [1, 1]]) {
+      const u = x + i * width * 0.5, v = y + j * width * 0.5
+      const h = terrain.coverage(u, v)
+      if (!site(u, v) || !finite(h) || Math.abs(h - z) > height * 0.55) return null
+    }
+    return { ...stem, width, height }
+  }
+  // The renderer encodes the positive vertical root of the up vector.
+  // Anchor at the lower end, shorten the horizontal projection on slopes,
+  // and reject logs spanning a gully or an excluded surface.
+  const span = 1.1 + size * 3.3
+  const width = 0.09 + 0.21 * random(col, row, 0xc81a)
+  const dx = Math.cos(yaw) * span, dy = Math.sin(yaw) * span
+  const end = terrain.coverage(x + dx, y + dy)
+  if (!finite(end) || Math.abs(end - z) > 0.65 * span) return null
+  const steps = Math.ceil(span / 0.4)
+  for (let i = 1; i <= steps; i++) {
+    const t = i / steps, u = x + dx * t, v = y + dy * t
+    const h = terrain.coverage(u, v)
+    if (!site(u, v) || !finite(h) || Math.abs(h - lerp(z, end, t)) > width * 0.32) return null
+  }
+  const height = Math.hypot(span, end - z)
+  const sign = end < z ? -1 : 1
+  if (end < z) { stem.x += dx; stem.y += dy }
+  return { ...stem, z: Math.min(z, end) + width * 0.42, width, height,
+    tilted: true, upX: sign * dx / height, upZ: -sign * dy / height }
+}
+
 // Deterministic BC understory, cutblock regeneration, wetland sedge and boulder scatter driven
 // by VRI ground cover (`mask`), cutblock age, and wildfire age. Only places models present in
 // the baked pack (`byName`) and stays bounded to the near corridor / viewing radius.
 function groundLayer(scene, terrain, mask, byName, region, infill, budget) {
   const hasGroundModels = ['salal', 'huckleberry', 'devilsClub', 'swordFern', 'brackenFern',
     'fireweed', 'sedgeGrass', 'coniferSeedling', 'boulder'].some((id) => byName.has(id))
-  if (!hasGroundModels || budget <= 0) return []
+  const wood = infill && ['stump', 'log', 'debris'].some((id) => byName.has(id))
+  if ((!hasGroundModels && !wood) || budget <= 0) return []
 
   const { half } = terrain
   const [cx, cy] = scene.camera?.position ?? [0, 0]
@@ -727,6 +821,9 @@ function groundLayer(scene, terrain, mask, byName, region, infill, budget) {
   const floorShare = dry ? 0.1 : 0.22
   const toRoute = routeDistance(route, infill ? reach : ROAD_CLEAR_METRES)
   const distance = corridor ? toRoute : (x, y) => Math.hypot(x - cx, y - cy)
+  const site = wood ? cutSites(scene, mask, distance, corridor) : null
+  const piles = site && !numbers(scene.debris?.data).length
+  const herbs = dry ? pick('dryGrass', 'huckleberry') : pick('swordFern', 'brackenFern', 'huckleberry')
   const fireweed = byName.get('fireweed')
   const seedling = byName.get('coniferSeedling')
   const bracken = byName.get('brackenFern')
@@ -749,6 +846,14 @@ function groundLayer(scene, terrain, mask, byName, region, infill, budget) {
         const cover = mask.data[k + 1]
         const ageYears = (mask.data[k + 2] / 255) * 20
         if (cover === 5 || cover === 8) continue
+        if (infill && cover === 6) {
+          if (!site || random(col, row, 0x750b) * 24 > reach - d) continue
+          const z = terrain.coverage(x, y)
+          if (!finite(z)) continue
+          const piece = cutWood(x, y, z, col, row, ageYears, site, terrain, byName, piles, scene.origin)
+          if (piece) plants.push(piece)
+          continue
+        }
         if (infill) {
           if (cover !== 0 && cover !== 1 && cover !== 2) continue
           // Break up the carpet into roughly 9 m patches. The same seed in
@@ -819,7 +924,11 @@ function groundLayer(scene, terrain, mask, byName, region, infill, budget) {
         } else if ((cover === 0 || cover === 1) && forestFloor.length && closure < 0.88 && roll < (infill ? 0.65 : floorShare)) {
           // Understory ferns, salal, huckleberry and devil's club under open/moderate canopy.
           if (d <= 220 || corridor) {
-            variant = forestFloor[hash(col, row, 0x77) % forestFloor.length]
+            // Nearby plants share a dominant species. Dense shade favours
+            // small ferns in wet stands and thinner cover on dry ground.
+            const patch = hash(Math.floor((xOrigin + x) / 7), Math.floor((yOrigin + y) / 7), 0x77)
+            const pool = infill && herbs.length && (closure > 0.55 || roll < 0.33) ? herbs : forestFloor
+            variant = pool[infill ? patch % pool.length : hash(col, row, 0x77) % pool.length]
             height = variant.height * sizeJitter
             width = variant.width * sizeJitter
           }
@@ -832,6 +941,25 @@ function groundLayer(scene, terrain, mask, byName, region, infill, budget) {
           variant,
           yaw: treeYaw(x, y, scene.origin),
         })
+        // Small satellite clumps around a parent, each rechecked against
+        // the DEM, road clearance, canopy and cover (including cut edges).
+        if (!infill || cover > 1 || !herbs.length) continue
+        const count = Math.floor(random(col, row, 0x7162) * (dry ? 3 : 5) * (1 - closure * 0.65))
+        for (let i = 0; i < count && plants.length < budget; i++) {
+          const angle = random(col, row, 0x2cb4) * Math.PI * 2 + i * 2.4
+          const r = 0.42 + random(col, row, 0x42a1 + i) * 0.85
+          const u = x + r * Math.cos(angle), v = y + r * Math.sin(angle)
+          const dist = distance(u, v)
+          if (dist > reach || (corridor && dist < ROAD_CLEAR_METRES)) continue
+          const k = maskIndex(mask, u, v)
+          if (mask.data[k + 1] !== cover || mask.data[k] > 224) continue
+          const h = terrain.coverage(u, v)
+          if (!finite(h) || Math.abs(h - z) > 0.75 * r) continue
+          const companion = herbs[hash(col, row, 0x321c + i) % herbs.length]
+          const scale = (0.18 + 0.33 * random(col, row, 0xdd3c + i)) * (1 - 0.28 * closure)
+          plants.push({ x: u, y: v, z: h, height: companion.height * scale, width: companion.width * scale,
+            tone: random(col, row, 0xabcc + i), variant: companion, yaw: treeYaw(u, v, scene.origin) })
+        }
       }
     }
   }
@@ -928,9 +1056,11 @@ export function encodeForest(prepared, tiles = new Map()) {
     view.setFloat32(off + 12, stem.height / stem.variant.height, true)
     view.setFloat32(off + 16, turn, true)
     const seed = (hash(Math.round(stem.x), Math.round(stem.y), 101) & 0x1fff) || 1
-    view.setUint32(off + 20, stem.variant.index | (seed << 8), true)
-    view.setFloat32(off + 24, stem.upX ?? 0, true)
-    view.setFloat32(off + 28, stem.upZ ?? 0, true)
+    // SISC Tilted (pack.rs) stores the two axis components before
+    // the variant word. Only upright records put the variant at byte 20.
+    view.setFloat32(off + 20, stem.upX ?? 0, true)
+    view.setFloat32(off + 24, stem.upZ ?? 0, true)
+    view.setUint32(off + 28, stem.variant.index | (seed << 8), true)
     view.setFloat32(widthOffset + (uprightCount + i) * 4, Math.max(1e-4, stem.width / stem.variant.width), true)
   }
   bytes.set(mask.data, maskOffset)
@@ -943,4 +1073,35 @@ export function encodeForest(prepared, tiles = new Map()) {
     grass: grassCount,
     detailed: detailed.length + [...tiles.values()].reduce((sum, stems) => sum + stems.length, 0),
   }
+}
+
+// Tile generation is checked by the worker. Preserve arrival order, including
+// evictions followed by replacement. A retry must not rebuild the GPU forest.
+export function applyTileUpdates(scene, resident, batches) {
+  const next = new Map(resident)
+  for (const batch of batches) {
+    for (const key of batch.remove ?? []) next.delete(key)
+    for (const tile of batch.add ?? []) {
+      const key = tile.x + '/' + tile.y
+      const detail = scene.tileTrees(tile.data, batch.fields, batch.species)
+      const old = next.get(key)
+      const same = old?.length === detail.length && detail.every((stem, i) => {
+        const prev = old[i]
+        return stem.x === prev.x && stem.y === prev.y && stem.z === prev.z &&
+          stem.variant.index === prev.variant.index && stem.height === prev.height &&
+          stem.width === prev.width && stem.yaw === prev.yaw && stem.tilted === prev.tilted &&
+          stem.upX === prev.upX && stem.upZ === prev.upZ
+      })
+      if (!same) next.set(key, detail)
+    }
+  }
+  if (next.size === resident.size && [...next].every(([key, value]) => resident.get(key) === value)) return resident
+  return next
+}
+
+// Only for an already-mounted scene. The receiver retains the ground bytes
+// and their original resolution. Keep mask.half for the radius check.
+export function encodeInstanceUpdate(scene, tiles) {
+  const mask = { half: scene.mask.half, data: new Uint8Array(0), size: 0 }
+  return encodeForest({ ...scene, mask }, tiles)
 }

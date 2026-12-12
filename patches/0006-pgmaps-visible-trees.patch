@@ -1,0 +1,834 @@
+diff --git a/harness/src/lib.rs b/harness/src/lib.rs
+index efda070..7ed59ad 100644
+--- a/harness/src/lib.rs
++++ b/harness/src/lib.rs
+@@ -349,13 +349,24 @@ impl Harness {
+     }
+
+     /// Replace the stand without sending the fixed ground mask back over the JS bridge.
+-    pub fn update_instances(&mut self, bytes: Vec<u8>) -> Result<(), JsValue> {
++    pub fn update_instances(&mut self, bytes: Vec<u8>) -> Result<bool, JsValue> {
+         let entry = techniques::find("forest").ok_or_else(|| js_err("no forest technique"))?;
+         if self.environment.is_none() { return Err(js_err("no active environment")); }
+         let scene = self.scene.as_mut().ok_or_else(|| js_err("no active scene"))?;
++        let compatible = scene.has_widths();
+         scene.replace_instances(bytes).map_err(js_err)?;
++        if let (Some((active, renderer)), Some(terrain), Some(atlases)) =
++            (self.technique.as_mut(), self.terrain.as_ref(), self.atlases.as_ref()) {
++            let world = techniques::World { variants: &self.variants, terrain, scene, atlases, atlas_files: &self.atlas_files };
++            if compatible && active.name == entry.name && renderer.replace_instances(&self.ctx, &world) {
++                self.frame_index = 0;
++                self.still = 0;
++                self.last = None;
++                return Ok(true);
++            }
++        }
+         self.build_forest(entry);
+-        Ok(())
++        Ok(false)
+     }
+
+     fn build_forest(&mut self, entry: &'static techniques::Entry) {
+diff --git a/harness/src/techniques/forest/march.wgsl b/harness/src/techniques/forest/march.wgsl
+index d50ad4f..d71cce4 100644
+--- a/harness/src/techniques/forest/march.wgsl
++++ b/harness/src/techniques/forest/march.wgsl
+@@ -68,14 +68,23 @@ fn box_corner(vi: u32) -> vec3f {
+     return c;
+ }
+
++// Both the shadow grid and this vertex stage read the same sorted plants.
++// Only the two indices of a visible plant are streamed when the camera moves.
++@group(0) @binding(10) var<storage, read> records: array<vec4u>;
++
+ struct PlantIn {
+-    @builtin(vertex_index) vi: u32,
+-    @location(0) pos: vec3f,
+-    @location(1) packed: u32,
+-    @location(2) data: u32,
+-    @location(3) tilt: vec2f,
+-    @location(4) plant: u32,
+-    @location(5) size: vec2f,
++    vi: u32,
++    pos: vec3f,
++    packed: u32,
++    data: u32,
++    tilt: vec2f,
++    plant: u32,
++    size: vec2f,
++}
++fn read_plant(vi: u32, pair: vec2u) -> PlantIn {
++    let a = records[pair.x * 2u];
++    let b = records[pair.x * 2u + 1u];
++    return PlantIn(vi, bitcast<vec3f>(a.xyz), a.w, b.x, unpack2x16snorm(b.y), pair.y, bitcast<vec2f>(b.zw));
+ }
+
+ fn plant_out(p: PlantIn) -> VsOut {
+@@ -114,7 +123,8 @@ fn plant_out(p: PlantIn) -> VsOut {
+ }
+
+ @vertex
+-fn vs_box(p: PlantIn) -> VsOut {
++fn vs_box(@builtin(vertex_index) vi: u32, @location(0) pair: vec2u) -> VsOut {
++    let p = read_plant(vi, pair);
+     var o = plant_out(p);
+     if (o.clip.w == 0.0) {
+         o.clip = vec4f(2.0, 2.0, 2.0, 1.0);
+@@ -128,7 +138,8 @@ fn vs_box(p: PlantIn) -> VsOut {
+ }
+
+ @vertex
+-fn vs_rect(p: PlantIn) -> VsOut {
++fn vs_rect(@builtin(vertex_index) vi: u32, @location(0) pair: vec2u) -> VsOut {
++    let p = read_plant(vi, pair);
+     var o = plant_out(p);
+     if (o.clip.w == 0.0) {
+         o.clip = vec4f(2.0, 2.0, 2.0, 1.0);
+@@ -149,7 +160,10 @@ fn vs_rect(p: PlantIn) -> VsOut {
+     }
+     let b = frame_basis(v);
+     let grow = dist / (dist - depth);
+-    let ext = vec2f(dot(abs(b.r), half), dot(abs(b.u), half)) * grow + vec2f(1.5 * frame.cam_up.w * dist);
++    // The perspective factor already encloses all eight box corners.
++    // Projection and the fragment ray use the same temporal offset. Only
++    // leave a subpixel margin for rasterisation and floating-point error.
++    let ext = vec2f(dot(abs(b.r), half), dot(abs(b.u), half)) * grow + vec2f(0.125 * frame.cam_up.w * dist);
+     let q = mid + b.r * (corner.x * ext.x) + b.u * (corner.y * ext.y);
+     let rot = mat3x3f(o.x_axis, o.y_axis, o.z_axis);
+     o.clip = frame.view_proj * vec4f(p.pos + rot * q - frame.cam_pos.xyz, 1.0);
+diff --git a/harness/src/techniques/forest/near.rs b/harness/src/techniques/forest/near.rs
+index 55c2e50..37b6226 100644
+--- a/harness/src/techniques/forest/near.rs
++++ b/harness/src/techniques/forest/near.rs
+@@ -476,6 +476,11 @@ impl Meshes {
+         }
+     }
+
++    /// The plant numbers changed. Retain the GPU meshes, materials and pipeline.
++    pub fn reindex(&mut self, world: &World) {
++        self.grid = PlantGrid::new(world);
++    }
++
+     /// The plants within the mesh distance, their parts in the frustum and each part's level
+     /// (t5_near.rs gather, with its defaults: per-frame dissolve, culling on, k pixels).
+     pub fn gather(&mut self, ctx: &Ctx, world: &World, frame: &FrameInfo, lod: f32, band: f32, k: f32) {
+diff --git a/harness/src/techniques/mod.rs b/harness/src/techniques/mod.rs
+index 1e8fed1..1c6ae7d 100644
+--- a/harness/src/techniques/mod.rs
++++ b/harness/src/techniques/mod.rs
+@@ -28,6 +28,9 @@ pub trait Technique {
+     /// result file shows where the time goes.
+     fn render(&mut self, ctx: &Ctx, world: &World, frame: &FrameInfo, enc: &mut wgpu::CommandEncoder);
+
++    /// Same terrain, mask, lens and plant pack. Return false to request a full mount.
++    fn replace_instances(&mut self, _ctx: &Ctx, _world: &World) -> bool { false }
++
+     /// Numbers for the result file and the overlay, e.g. ("instances drawn", n). Called after
+     /// `render`.
+     fn stats(&self) -> Vec<(String, f64)> {
+diff --git a/harness/src/techniques/tf_far.rs b/harness/src/techniques/tf_far.rs
+index a41608e..35942a4 100644
+--- a/harness/src/techniques/tf_far.rs
++++ b/harness/src/techniques/tf_far.rs
+@@ -334,7 +334,7 @@ struct BaseInstance {
+
+ // --------------------------------------------------------------------------------- ordering
+
+-fn pcg(v: u32) -> u32 {
++pub(super) fn pcg(v: u32) -> u32 {
+     let state = v.wrapping_mul(747796405).wrapping_add(2891336453);
+     let word = ((state >> ((state >> 28) + 4)) ^ state).wrapping_mul(277803737);
+     (word >> 22) ^ word
+@@ -457,7 +457,56 @@ struct RastSet {
+     labels: [String; 3],
+ }
+
++struct PackedForest {
++    far_capable: Vec<bool>,
++    tiles: Vec<TileInfo>,
++    side: usize,
++    half: f32,
++    n_records: usize,
++    rec: Vec<u32>,
++    heights: Vec<f32>,
++    smin: f32,
++    sstep: f32,
++    height_error: f32,
++    order_ms: f64,
++    record_bytes: u64,
++}
++
++struct FarBuffers {
++    layout: wgpu::BindGroupLayout,
++    info: wgpu::Buffer,
++    tables: wgpu::Buffer,
++    heights: wgpu::Buffer,
++    tiles: wgpu::Buffer,
++    records: wgpu::Buffer,
++}
++
++impl FarBuffers {
++    fn bind(&self, ctx: &Ctx, world: &World, far_u: &wgpu::Buffer) -> wgpu::BindGroup {
++        let a = world.atlases;
++        ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
++            label: Some("far shared"),
++            layout: &self.layout,
++            entries: &[
++                buf(0, &ctx.frame_buffer),
++                buf(1, &self.info),
++                buf(2, far_u),
++                buf(3, &self.tiles),
++                buf(4, &self.records),
++                tex(5, &a.albedo),
++                tex(6, &a.normal),
++                tex(7, &a.depth),
++                tex(8, &a.vis),
++                wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::Sampler(&a.sampler) },
++                buf(10, &self.tables),
++                buf(11, &self.heights),
++            ],
++        })
++    }
++}
++
+ pub struct Far {
++    buffers: FarBuffers,
+     cfg: Config,
+     /// (technique `forest`) leave the full-screen resolve out: the caller resolves into its own targets
+     pub(crate) skip_resolve: bool,
+@@ -475,7 +524,7 @@ pub struct Far {
+     items_all: u32,
+     pub(crate) quant: [f32; 2],
+     pixel_angle: f32,
+-    build_ms: f64,
++    pub(super) build_ms: f64,
+     order_ms: f64,
+     height_error: f32,
+     // GPU
+@@ -706,18 +755,7 @@ impl Far {
+         [self.cfg.hand, self.cfg.xf]
+     }
+
+-    /// The far field with its settings given as the `far=` parameter's text.
+-    pub(crate) fn with_text(ctx: &Ctx, world: &World, text: &str) -> Self {
+-        let query = page_query();
+-        let mut cfg = Config::parse(text);
+-        // Keep both dimensions and the exact centre used by the march at the handoff.
+-        if world.scene.has_widths() { cfg.rec = 32; }
+-        let d = &ctx.device;
+-        let t_start = now();
+-        assert!(world.variants.len() <= MAX_VARIANTS);
+-        let (width, height) = (ctx.targets.width, ctx.targets.height);
+-        let pixel_angle = 2.0 * (ctx.fov_y_deg.to_radians() * 0.5).tan() / height as f32;
+-
++    fn pack(world: &World, cfg: &Config, pixel_angle: f32) -> PackedForest {
+         // ---- which trees can ever be in the far field
+         let trees: &[Upright] = &world.scene.upright()[..world.scene.trees];
+         let (mut smin, mut smax) = (f32::MAX, f32::MIN);
+@@ -896,6 +934,51 @@ impl Far {
+         }
+         drop(order);
+         let record_bytes = (n_records * words * 4) as u64;
++        PackedForest { far_capable, tiles, side, half, n_records, rec, heights, smin, sstep, height_error, order_ms, record_bytes }
++    }
++
++    /// Keep the atlas lighting tables and pipelines. The far field and march
++    /// must agree on the eligible variants, even if the smallest stem changes.
++    pub(super) fn replace_trees(&mut self, ctx: &Ctx, world: &World) -> bool {
++        if self.cfg.rec != 32 || self.cfg.cull == Cull::None || !self.skip_resolve { return false; }
++        let started = now();
++        let p = Self::pack(world, &self.cfg, self.pixel_angle);
++        let items: u32 = p.tiles.iter().map(|t| t.count.div_ceil(64)).sum();
++        if p.far_capable != self.far_capable || p.side as u32 != self.tile_side ||
++            p.tiles.len() != self.tiles.len() || (items as u64) * 4 > self.items.size() {
++            return false;
++        }
++        let records = bytemuck::cast_slice(&p.rec);
++        if records.len() as u64 > self.buffers.records.size() {
++            self.buffers.records = ctx.buffer_with("far records", wgpu::BufferUsages::STORAGE, records);
++            self.bind0 = self.buffers.bind(ctx, world, &self.far_u);
++        } else {
++            ctx.queue.write_buffer(&self.buffers.records, 0, records);
++        }
++        ctx.queue.write_buffer(&self.buffers.tiles, 0, bytemuck::cast_slice(&p.tiles));
++        self.tiles = p.tiles;
++        self.quant = [p.smin, p.sstep];
++        self.records = p.n_records as u32;
++        self.items_all = items;
++        self.record_bytes = p.record_bytes;
++        self.order_ms = p.order_ms;
++        self.build_ms = now() - started;
++        true
++    }
++
++    /// The far field with its settings given as the `far=` parameter's text.
++    pub(crate) fn with_text(ctx: &Ctx, world: &World, text: &str) -> Self {
++        let query = page_query();
++        let mut cfg = Config::parse(text);
++        // Keep both dimensions and the exact centre used by the march at the handoff.
++        if world.scene.has_widths() { cfg.rec = 32; }
++        let d = &ctx.device;
++        let t_start = now();
++        assert!(world.variants.len() <= MAX_VARIANTS);
++        let (width, height) = (ctx.targets.width, ctx.targets.height);
++        let pixel_angle = 2.0 * (ctx.fov_y_deg.to_radians() * 0.5).tan() / height as f32;
++
++        let PackedForest { far_capable, tiles, side, half, n_records, rec, heights, smin, sstep, height_error, order_ms, record_bytes } = Self::pack(world, &cfg, pixel_angle);
+         let build_ms = now() - t_start;
+
+         let storage = wgpu::BufferUsages::STORAGE;
+@@ -928,7 +1011,10 @@ impl Far {
+
+         // ---- the buffers of a frame
+         let items_all: u32 = tiles.iter().map(|t| t.count.div_ceil(64)).sum();
+-        let items = d.create_buffer(&wgpu::BufferDescriptor { label: Some("far items"), size: (items_all.max(1) as u64) * 4, usage: storage | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
++        // One extra partially occupied group per tile bounds ceil(count/64)
++        // even when a live route replaces coarse trees up to the worker cap.
++        let capacity = if cfg.rec == 32 { items_all.max(500_000u32.div_ceil(64) + tiles.len() as u32) } else { items_all.max(1) };
++        let items = d.create_buffer(&wgpu::BufferDescriptor { label: Some("far items"), size: (capacity as u64) * 4, usage: storage | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+         let counter = d.create_buffer(&wgpu::BufferDescriptor { label: Some("far item count"), size: 16, usage: storage | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false });
+         let args = d.create_buffer(&wgpu::BufferDescriptor { label: Some("far dispatch"), size: 16, usage: storage | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::INDIRECT, mapped_at_creation: false });
+         let pixels = (width * height) as u64 * 4;
+@@ -967,25 +1053,11 @@ impl Far {
+                 storage_entry(11, all_stages, true),
+             ],
+         });
++        let buffers = FarBuffers {
++            layout: layout0.clone(), info: info_buf.clone(), tables, heights: heights_buf, tiles: tiles_buf, records: records_buf,
++        };
++        let bind0 = buffers.bind(ctx, world, &far_u);
+         let a = world.atlases;
+-        let bind0 = d.create_bind_group(&wgpu::BindGroupDescriptor {
+-            label: Some("far shared"),
+-            layout: &layout0,
+-            entries: &[
+-                buf(0, &ctx.frame_buffer),
+-                buf(1, &info_buf),
+-                buf(2, &far_u),
+-                buf(3, &tiles_buf),
+-                buf(4, &records_buf),
+-                tex(5, &a.albedo),
+-                tex(6, &a.normal),
+-                tex(7, &a.depth),
+-                tex(8, &a.vis),
+-                wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::Sampler(&a.sampler) },
+-                buf(10, &tables),
+-                buf(11, &heights_buf),
+-            ],
+-        });
+         let cs = wgpu::ShaderStages::COMPUTE;
+         let fs = wgpu::ShaderStages::FRAGMENT;
+         let layout_raster = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+@@ -1147,6 +1219,7 @@ impl Far {
+             .collect();
+
+         Far {
++            buffers,
+             skip_resolve: false,
+             pl_draw,
+             header: head.clone(),
+@@ -1266,13 +1339,13 @@ impl Far {
+             let cam = frame.cam.pos;
+             let dmin = cam.distance(cam.clamp(lo, hi));
+             let far_corner = Vec3::select((hi - cam).abs().cmpgt((lo - cam).abs()), hi, lo);
+-            if !self.cfg.all && cam.distance(far_corner) < t.far_min {
++            if !self.cfg.all && cam.distance(far_corner) < t.far_min * (self.pixel_angle / frame.pixel_angle) {
+                 continue;
+             }
+             let mut n = t.count;
+             if self.cfg.thin != 0 {
+                 let dd = dmin.max(1.0);
+-                let l = self.thin_levels(dd, t.wmax / (dd * self.pixel_angle));
++                let l = self.thin_levels(dd, t.wmax / (dd * frame.pixel_angle));
+                 let keep = if self.cfg.thin == 2 {
+                     (t.count as f32 * (-2.0 * l.floor()).exp2()).ceil() as u32
+                 } else {
+@@ -1450,7 +1523,8 @@ impl Technique for Far {
+             grid: [cfg.tile, self.tile_origin, self.tile_side as f32, self.records as f32],
+             thin: [cfg.thin_base, cfg.thin_near, cfg.thin_t, cfg.contrast],
+             quant: [self.quant[0], self.quant[1], cfg.bins as f32, (world.variants.len() * 144 * 4) as f32],
+-            misc: [frame.index, 0, self.tiles.len() as u32, 0],
++            // Tile cutoffs were built at full resolution. The active viewport can be smaller.
++            misc: [frame.index, 0, self.tiles.len() as u32, (self.pixel_angle / frame.pixel_angle).to_bits()],
+             planes: std::array::from_fn(|k| frame.planes[k].to_array()),
+         };
+         ctx.queue.write_buffer(&self.far_u, 0, bytemuck::bytes_of(&u));
+diff --git a/harness/src/techniques/tf_far_cull.wgsl b/harness/src/techniques/tf_far_cull.wgsl
+index 7b5b73b..ee2a2e2 100644
+--- a/harness/src/techniques/tf_far_cull.wgsl
++++ b/harness/src/techniques/tf_far_cull.wgsl
+@@ -73,7 +73,7 @@ fn cs_cull(@builtin(global_invocation_id) gid: vec3u) {
+     let cam = frame.cam_pos.xyz;
+     let dmin = distance(cam, clamp(cam, lo, hi));
+     let dmax = distance(cam, select(lo, hi, abs(hi - cam) > abs(lo - cam)));
+-    if (!ALL && dmax < ti.far_min) { return; }
++    if (!ALL && dmax < ti.far_min * bitcast<f32>(far.misc.w)) { return; }
+     var n = ti.count;
+     if (THIN != 0u) { n = min(n, prefix_count(dmin, ti)); }
+     if (HIZ && occluded(lo, hi)) { return; }
+diff --git a/harness/src/techniques/tz_forest.rs b/harness/src/techniques/tz_forest.rs
+index 0fdd304..f8ae3df 100644
+--- a/harness/src/techniques/tz_forest.rs
++++ b/harness/src/techniques/tz_forest.rs
+@@ -194,6 +194,24 @@ struct Quadtree {
+ }
+
+ impl Quadtree {
++    fn forest(world: &World, far: &Far, pixel_angle: f32) -> (Self, Vec<Instance>, Vec<u32>) {
++        let far_capable = &far.far_capable;
++        let [hand, xf] = far.handover();
++        let quant = far.quant;
++        let reach_of = |vi: usize, scale: f32| {
++            let v = &world.variants[vi];
++            if far_capable[vi] {
++                // (a little over: the far field judges the size from its quantised scale)
++                1.02 * 2.0 * v.frame_half[0] * (scale + quant[1]) / (hand * (1.0 - xf) * pixel_angle)
++            } else if v.cull > 0.0 {
++                v.cull
++            } else {
++                f32::MAX
++            }
++        };
++        Self::build(world, reach_of)
++    }
++
+     /// The plants sorted into cells: the instance records in that order, and each one's number in
+     /// the pack's order. `reach_of(variant, scale)`: how far away the march may still draw it.
+     fn build(world: &World, reach_of: impl Fn(usize, f32) -> f32) -> (Quadtree, Vec<Instance>, Vec<u32>) {
+@@ -509,7 +527,124 @@ fn section(src: &str, from: &str, to: &str) -> String {
+     src[a..b].to_string()
+ }
+
++/// Resources behind the march and lighting passes. Keep the fixed terrain,
++/// atlas bounds, variant data and layouts mounted across live tile batches.
++struct ForestBuffers {
++    march_layout: wgpu::BindGroupLayout,
++    info_buf: wgpu::Buffer,
++    bounds_view: wgpu::TextureView,
++    depth_copy_view: wgpu::TextureView,
++    march_instances: wgpu::Buffer,
++    params_buf: wgpu::Buffer,
++    l0: wgpu::BindGroupLayout,
++    l1: wgpu::BindGroupLayout,
++    l2: wgpu::BindGroupLayout,
++    cell_start: wgpu::Buffer,
++    cell_items: wgpu::Buffer,
++    cell_hmax: wgpu::Buffer,
++    terr_nrm: wgpu::TextureView,
++    terr_hd: wgpu::TextureView,
++    terr_xs: wgpu::Buffer,
++    terr_lut: wgpu::Buffer,
++    far_mask: wgpu::TextureView,
++    lin: wgpu::Sampler,
++    params: Params,
++}
++
++impl ForestBuffers {
++    fn bind(&self, ctx: &Ctx, world: &World, fu_buf: &wgpu::Buffer,
++            g_views: &[wgpu::TextureView], canopy: &Canopy) -> (wgpu::BindGroup, [wgpu::BindGroup; 3]) {
++        let d = &ctx.device;
++        let a = world.atlases;
++        fn view(binding: u32, v: &wgpu::TextureView) -> wgpu::BindGroupEntry<'_> {
++            wgpu::BindGroupEntry { binding, resource: wgpu::BindingResource::TextureView(v) }
++        }
++        fn buf(binding: u32, b: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
++            wgpu::BindGroupEntry { binding, resource: b.as_entire_binding() }
++        }
++        let march_bind = d.create_bind_group(&wgpu::BindGroupDescriptor {
++            label: Some("forest march"),
++            layout: &self.march_layout,
++            entries: &[
++                buf(0, &ctx.frame_buffer),
++                buf(1, &self.info_buf),
++                buf(2, fu_buf),
++                view(3, &a.albedo),
++                view(4, &a.normal),
++                view(5, &a.depth),
++                view(6, &a.vis),
++                wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::Sampler(&a.sampler) },
++                view(8, &self.bounds_view),
++                view(9, &self.depth_copy_view),
++                buf(10, &self.march_instances),
++            ],
++        });
++        let light_binds = [
++            d.create_bind_group(&wgpu::BindGroupDescriptor {
++                label: Some("forest light 0"),
++                layout: &self.l0,
++                entries: &[
++                    buf(0, &ctx.frame_buffer),
++                    buf(1, &self.info_buf),
++                    buf(2, fu_buf),
++                    buf(3, &self.params_buf),
++                    buf(4, &canopy.cu),
++                    view(5, &ctx.targets.depth_view),
++                    view(6, &g_views[0]),
++                    view(7, &g_views[1]),
++                    view(8, &g_views[2]),
++                    view(9, &g_views[3]),
++                    view(10, &a.depth),
++                    wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::Sampler(&a.sampler) },
++                    buf(12, &self.march_instances),
++                ],
++            }),
++            d.create_bind_group(&wgpu::BindGroupDescriptor {
++                label: Some("forest light 1"),
++                layout: &self.l1,
++                entries: &[buf(0, &self.cell_start), buf(1, &self.cell_items), buf(2, &self.cell_hmax), view(3, &self.terr_nrm), view(4, &self.terr_hd), buf(5, &self.terr_xs), buf(6, &self.terr_lut), view(7, &self.far_mask), wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::Sampler(&self.lin) }],
++            }),
++            d.create_bind_group(&wgpu::BindGroupDescriptor {
++                label: Some("forest light 2"),
++                layout: &self.l2,
++                entries: &[view(0, &canopy.height), view(1, &canopy.hazel), view(2, &canopy.dens0), view(3, &canopy.dens1), wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&self.lin) }, buf(5, &canopy.tables)],
++            }),
++        ];
++        (march_bind, light_binds)
++    }
++
++    fn grid_params(params: &mut Params, g: &Grid) {
++        params.grid = [g.min[0], g.min[1], g.cell, g.top];
++        params.dims[0] = g.levels;
++        params.dims[1] = 0;
++        for k in 0..8 {
++            params.level_off[k / 4][k % 4] = g.level_off[k];
++            params.level_n[k / 4][k % 4] = g.level_n[k];
++        }
++    }
++
++    fn upload(&mut self, ctx: &Ctx, inst: &[Instance], g: &Grid) {
++        // Growing a single storage buffer only changes its bind group. A
++        // smaller replacement uses the original allocation and updated counts.
++        let write = |buf: &mut wgpu::Buffer, name: &str, data: &[u8]| {
++            if data.len() as u64 > buf.size() {
++                *buf = ctx.buffer_with(name, wgpu::BufferUsages::STORAGE, data);
++            } else if !data.is_empty() {
++                ctx.queue.write_buffer(buf, 0, data);
++            }
++        };
++        write(&mut self.march_instances, "forest plants", bytemuck::cast_slice(inst));
++        write(&mut self.cell_start, "forest grid cell starts", bytemuck::cast_slice(&g.start));
++        write(&mut self.cell_items, "forest grid tree references", bytemuck::cast_slice(&g.items));
++        write(&mut self.cell_hmax, "forest grid cell tops", bytemuck::cast_slice(&g.hmax));
++        Self::grid_params(&mut self.params, g);
++        ctx.queue.write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&self.params));
++    }
++}
++
+ pub struct Forest {
++    buffers: ForestBuffers,
++    refreshes: u32,
+     travel_shadows: bool,
+     cfg: Config,
+     temporal: Temporal,
+@@ -519,7 +654,9 @@ pub struct Forest {
+     meshes: near::Meshes,
+     // the march
+     tree: Quadtree,
+-    march_instances: wgpu::Buffer,
++    plant_numbers: Vec<u32>,
++    visible: Vec<[u32; 2]>,
++    candidates: u32,
+     march_plants: wgpu::Buffer,
+     march_box: wgpu::RenderPipeline,
+     march_rect: wgpu::RenderPipeline,
+@@ -539,6 +676,62 @@ pub struct Forest {
+ }
+
+ impl Forest {
++    fn pair_buffer(ctx: &Ctx, count: usize) -> wgpu::Buffer {
++        ctx.device.create_buffer(&wgpu::BufferDescriptor {
++            label: Some("forest visible plant pairs"),
++            size: (count.max(1) * 8) as u64,
++            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
++            mapped_at_creation: false,
++        })
++    }
++
++    /// Eliminate whole instances before issuing four or 36 vertices per tree.
++    /// Preserve the original slab boundaries, draw order and per-plant seeds.
++    fn compact(&mut self, ctx: &Ctx, world: &World, frame: &FrameInfo) {
++        let up = world.scene.upright();
++        self.candidates = 0;
++        self.visible.clear();
++        for dr in &mut self.draws {
++            let source = dr.first..dr.first + dr.count;
++            self.candidates += dr.count;
++            dr.first = self.visible.len() as u32;
++            for index in source {
++                let plant = self.plant_numbers[index as usize];
++                if world.scene.has_widths() && (plant as usize) < up.len() {
++                    let p = &up[plant as usize];
++                    let vi = variant_of(p.data);
++                    let v = &world.variants[vi];
++                    let width = world.scene.width_scale(plant as usize, p.scale);
++                    let extent = width.max(p.scale);
++                    let base = Vec3::from(p.pos);
++                    let d = base.distance(frame.cam.pos);
++                    // The shader measures from the rotated centre. Bound its
++                    // offset at every yaw and leave a little rounding margin.
++                    let offset = v.center.length() * extent + 0.05;
++                    let min_d = d - offset;
++                    if v.cull > 0.0 && min_d > v.cull { continue; }
++                    let mesh_end = (self.cfg.lod - self.cfg.band.max(1e-3) * 0.5) * v.lod_scale.max(1e-3);
++                    if self.meshes.has_mesh[vi] && d + offset < mesh_end { continue; }
++                    if self.far.far_capable[vi] {
++                        // Match forest/shared.wgsl's handover jitter. Independently
++                        // scaled PGMaps records retain their exact scales.
++                        let seed = (p.data >> 8) & 0x1fff;
++                        let r = super::tf_far::pcg(seed * 7919 + 11) as f32 / 4294967296.0;
++                        let hand = self.fu.hand[0] * (1.0 + self.fu.hand[1] * (2.0 * r - 1.0));
++                        if min_d * frame.pixel_angle * hand > 2.001 * v.frame_half[0] * extent { continue; }
++                    }
++                    let pad = d * frame.pixel_angle * 2.0;
++                    if !frame.sphere_visible(base, offset + v.radius * extent + pad) { continue; }
++                }
++                self.visible.push([index, plant]);
++            }
++            dr.count = self.visible.len() as u32 - dr.first;
++        }
++        if !self.visible.is_empty() {
++            ctx.queue.write_buffer(&self.march_plants, 0, bytemuck::cast_slice(&self.visible));
++        }
++    }
++
+     fn new(ctx: &Ctx, world: &World) -> Self {
+         let d = &ctx.device;
+         let mut cfg = Config::from_page();
+@@ -575,22 +768,12 @@ impl Forest {
+         // ---- the march's plants: every plant, in cells; each the march's while it is at least
+         // the handover size (or, for a variant the far field never has, until its draw distance)
+         let t0 = now();
+-        let reach_of = |vi: usize, scale: f32| {
+-            let v = &world.variants[vi];
+-            if far_capable[vi] {
+-                // (a little over: the far field judges the size from its quantised scale)
+-                1.02 * 2.0 * v.frame_half[0] * (scale + quant[1]) / (hand * (1.0 - xf) * pixel_angle)
+-            } else if v.cull > 0.0 {
+-                v.cull
+-            } else {
+-                f32::MAX
+-            }
+-        };
+-        let (tree, inst, plants) = Quadtree::build(world, reach_of);
++        let (tree, inst, plants) = Quadtree::forest(world, &far, pixel_angle);
+         facts.push(("march sort ms".into(), now() - t0));
+-        let march_instances = ctx.buffer_with("forest plants", wgpu::BufferUsages::VERTEX | storage, bytemuck::cast_slice(&inst));
+-        let march_plants = ctx.buffer_with("forest plant numbers", wgpu::BufferUsages::VERTEX, bytemuck::cast_slice(&plants));
+-        drop(plants);
++        // Even an empty stand must have one complete storage record for the vertex binding.
++        let records = if inst.is_empty() { &[0u8; 32][..] } else { bytemuck::cast_slice(&inst) };
++        let march_instances = ctx.buffer_with("forest plants", storage, records);
++        let march_plants = Self::pair_buffer(ctx, plants.len());
+
+         // ---- the shadows' grid, over the same records (technique `shadows`, CPU build)
+         let t0 = now();
+@@ -599,13 +782,7 @@ impl Forest {
+         facts.push(("grid megabytes".into(), (g.start.len() * 4 + g.items.len() * 4 + g.hmax.len() * 4) as f64 / 1e6));
+         drop(inst);
+         let mut params = Params::zeroed();
+-        params.grid = [g.min[0], g.min[1], g.cell, g.top];
+-        params.dims[0] = g.levels;
+-        params.dims[1] = 0;
+-        for k in 0..8 {
+-            params.level_off[k / 4][k % 4] = g.level_off[k];
+-            params.level_n[k / 4][k % 4] = g.level_n[k];
+-        }
++        ForestBuffers::grid_params(&mut params, &g);
+         let cell_start = ctx.buffer_with("forest grid cell starts", storage, bytemuck::cast_slice(&g.start));
+         let cell_items = ctx.buffer_with("forest grid tree references", storage, bytemuck::cast_slice(&g.items));
+         let cell_hmax = ctx.buffer_with("forest grid cell tops", storage, bytemuck::cast_slice(&g.hmax));
+@@ -696,32 +873,10 @@ impl Forest {
+         let depth_ty = wgpu::TextureSampleType::Depth;
+         let d2 = wgpu::TextureViewDimension::D2;
+         let d2a = wgpu::TextureViewDimension::D2Array;
+-        fn view(binding: u32, v: &wgpu::TextureView) -> wgpu::BindGroupEntry<'_> {
+-            wgpu::BindGroupEntry { binding, resource: wgpu::BindingResource::TextureView(v) }
+-        }
+-        fn buf(binding: u32, b: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
+-            wgpu::BindGroupEntry { binding, resource: b.as_entire_binding() }
+-        }
+-        let a = world.atlases;
+         let march_layout = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+             label: Some("forest march"),
+-            entries: &[uni(0), uni(1), uni(2), tex(3, filt, d2a), tex(4, filt, d2a), tex(5, filt, d2a), tex(6, filt, d2a), smp(7), tex(8, raw, d2), tex(9, depth_ty, d2)],
+-        });
+-        let march_bind = d.create_bind_group(&wgpu::BindGroupDescriptor {
+-            label: Some("forest march"),
+-            layout: &march_layout,
+-            entries: &[
+-                buf(0, &ctx.frame_buffer),
+-                buf(1, &info_buf),
+-                buf(2, &fu_buf),
+-                view(3, &a.albedo),
+-                view(4, &a.normal),
+-                view(5, &a.depth),
+-                view(6, &a.vis),
+-                wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::Sampler(&a.sampler) },
+-                view(8, &bounds_view),
+-                view(9, &depth_copy_view),
+-            ],
++            entries: &[uni(0), uni(1), uni(2), tex(3, filt, d2a), tex(4, filt, d2a), tex(5, filt, d2a), tex(6, filt, d2a), smp(7), tex(8, raw, d2), tex(9, depth_ty, d2),
++                wgpu::BindGroupLayoutEntry { visibility: wgpu::ShaderStages::VERTEX, ..sto(10) }],
+         });
+         let march_pl = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("forest march"), bind_group_layouts: &[Some(&march_layout)], immediate_size: 0 });
+         let march_module = ctx.shader("forest march", &format!("{shared}\n{}", include_str!("forest/march.wgsl")));
+@@ -734,8 +889,7 @@ impl Forest {
+                     entry_point: Some(vs),
+                     compilation_options: Default::default(),
+                     buffers: &[
+-                        Some(wgpu::VertexBufferLayout { array_stride: 32, step_mode: wgpu::VertexStepMode::Instance, attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Uint32, 2 => Uint32, 3 => Snorm16x2, 5 => Float32x2] }),
+-                        Some(wgpu::VertexBufferLayout { array_stride: 4, step_mode: wgpu::VertexStepMode::Instance, attributes: &wgpu::vertex_attr_array![4 => Uint32] }),
++                        Some(wgpu::VertexBufferLayout { array_stride: 8, step_mode: wgpu::VertexStepMode::Instance, attributes: &wgpu::vertex_attr_array![0 => Uint32x2] }),
+                     ],
+                 },
+                 primitive: wgpu::PrimitiveState {
+@@ -833,37 +987,12 @@ impl Forest {
+             label: Some("forest light 2"),
+             entries: &[tex(0, raw, d2), tex(1, raw, d2), tex(2, filt, d2), tex(3, filt, d2), smp(4), sto(5)],
+         });
+-        let light_binds = [
+-            d.create_bind_group(&wgpu::BindGroupDescriptor {
+-                label: Some("forest light 0"),
+-                layout: &l0,
+-                entries: &[
+-                    buf(0, &ctx.frame_buffer),
+-                    buf(1, &info_buf),
+-                    buf(2, &fu_buf),
+-                    buf(3, &params_buf),
+-                    buf(4, &canopy.cu),
+-                    view(5, &ctx.targets.depth_view),
+-                    view(6, &g_views[0]),
+-                    view(7, &g_views[1]),
+-                    view(8, &g_views[2]),
+-                    view(9, &g_views[3]),
+-                    view(10, &a.depth),
+-                    wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::Sampler(&a.sampler) },
+-                    buf(12, &march_instances),
+-                ],
+-            }),
+-            d.create_bind_group(&wgpu::BindGroupDescriptor {
+-                label: Some("forest light 1"),
+-                layout: &l1,
+-                entries: &[buf(0, &cell_start), buf(1, &cell_items), buf(2, &cell_hmax), view(3, &terr_nrm), view(4, &terr_hd), buf(5, &terr_xs), buf(6, &terr_lut), view(7, &far_mask), wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::Sampler(&lin) }],
+-            }),
+-            d.create_bind_group(&wgpu::BindGroupDescriptor {
+-                label: Some("forest light 2"),
+-                layout: &l2,
+-                entries: &[view(0, &canopy.height), view(1, &canopy.hazel), view(2, &canopy.dens0), view(3, &canopy.dens1), wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&lin) }, buf(5, &canopy.tables)],
+-            }),
+-        ];
++        let buffers = ForestBuffers {
++            march_layout, info_buf, bounds_view, depth_copy_view, march_instances, params_buf,
++            l0: l0.clone(), l1: l1.clone(), l2: l2.clone(), cell_start, cell_items, cell_hmax,
++            terr_nrm, terr_hd, terr_xs, terr_lut, far_mask, lin, params,
++        };
++        let (march_bind, light_binds) = buffers.bind(ctx, world, &fu_buf, &g_views, &canopy);
+         let resolve_src = include_str!("shadows/resolve.wgsl");
+         let shade_src = include_str!("t5_canopy_shade.wgsl");
+         let shadow_fns = section(resolve_src, "// ------------------------------------------------------------------ the desktop's shadow march", "// ------------------------------------------------------------------ the BVH");
+@@ -905,6 +1034,8 @@ impl Forest {
+             thin: [if cfg.thin { 1.0 } else { 0.0 }, cfg.d0, cfg.d1, 0.0],
+         };
+         Forest {
++            buffers,
++            refreshes: 0,
+             travel_shadows: near_data::url_param("travelShadows").as_deref() == Some("1"),
+             cfg,
+             temporal,
+@@ -913,7 +1044,9 @@ impl Forest {
+             g_views,
+             meshes,
+             tree,
+-            march_instances,
++            plant_numbers: plants,
++            visible: Vec::new(),
++            candidates: 0,
+             march_plants,
+             march_box,
+             march_rect,
+@@ -932,6 +1065,43 @@ impl Forest {
+ }
+
+ impl Technique for Forest {
++    fn replace_instances(&mut self, ctx: &Ctx, world: &World) -> bool {
++        if !self.far.replace_trees(ctx, world) { return false; }
++        let start = now();
++        self.fu.hand[2..].copy_from_slice(&self.far.quant);
++        let pixel_angle = 2.0 * (ctx.fov_y_deg.to_radians() * 0.5).tan() / ctx.targets.height as f32;
++        let (tree, inst, plants) = Quadtree::forest(world, &self.far, pixel_angle);
++        let sort_ms = now() - start;
++        let t0 = now();
++        let grid = Grid::build(&plant_boxes(&inst, world.variants), 8.0);
++        let grid_ms = now() - t0;
++        let grid_mb = ((grid.start.len() + grid.items.len() + grid.hmax.len()) * 4) as f64 / 1e6;
++        self.buffers.upload(ctx, &inst, &grid);
++        drop((inst, grid));
++        if (plants.len() * 8) as u64 > self.march_plants.size() {
++            self.march_plants = Self::pair_buffer(ctx, plants.len());
++        }
++        self.tree = tree;
++        self.plant_numbers = plants;
++        self.meshes.reindex(world);
++        let t0 = now();
++        let canopy = canopy_data(ctx, world, &self.cfg);
++        (self.march_bind, self.light_binds) = self.buffers.bind(ctx, world, &self.fu_buf, &self.g_views, &canopy);
++        for (key, value) in &mut self.facts {
++            match key.as_str() {
++                "canopy build ms" => *value = now() - t0,
++                "march sort ms" => *value = sort_ms,
++                "grid build ms" => *value = grid_ms,
++                "grid megabytes" => *value = grid_mb,
++                "far build ms" => *value = self.far.build_ms,
++                "mesh load ms" => *value = 0.0,
++                _ => {}
++            }
++        }
++        self.refreshes += 1;
++        true
++    }
++
+     fn render(&mut self, ctx: &Ctx, world: &World, frame: &FrameInfo, enc: &mut wgpu::CommandEncoder) {
+         // ---- the temporal pass moves the whole picture by this frame's offset
+         if frame.index == 0 { self.temporal.reset(); }
+@@ -944,8 +1114,9 @@ impl Technique for Forest {
+         ctx.queue.write_buffer(&self.fu_buf, 0, bytemuck::bytes_of(&self.fu));
+         if frame.still == 0 {
+             self.meshes.gather(ctx, world, frame, self.cfg.lod, self.cfg.band, self.cfg.k);
++            self.tree.select(frame, &mut self.draws);
++            self.compact(ctx, world, frame);
+         }
+-        self.tree.select(frame, &mut self.draws);
+
+         // ---- the near band: meshes (this pass also clears the G-buffer)
+         {
+@@ -989,7 +1160,7 @@ impl Technique for Forest {
+         let size = wgpu::Extent3d { width: ctx.targets.depth.width(), height: ctx.targets.depth.height(), depth_or_array_layers: 1 };
+         for g in 0..edges.len() - 1 {
+             let run = &self.draws[edges[g]..edges[g + 1]];
+-            if run.is_empty() {
++            if run.iter().all(|dr| dr.count == 0) {
+                 continue;
+             }
+             enc.copy_texture_to_texture(
+@@ -1007,10 +1178,10 @@ impl Technique for Forest {
+             });
+             ctx.active_view(&mut pass);
+             pass.set_bind_group(0, &self.march_bind, &[]);
+-            pass.set_vertex_buffer(0, self.march_instances.slice(..));
+-            pass.set_vertex_buffer(1, self.march_plants.slice(..));
++            pass.set_vertex_buffer(0, self.march_plants.slice(..));
+             let mut boxes_now = None;
+             for dr in run {
++                if dr.count == 0 { continue; }
+                 let as_box = dr.near < BOX_NEAR;
+                 if boxes_now != Some(as_box) {
+                     pass.set_pipeline(if as_box { &self.march_box } else { &self.march_rect });
+@@ -1065,6 +1236,8 @@ impl Technique for Forest {
+
+     fn stats(&self) -> Vec<(String, f64)> {
+         let mut s = vec![("instances marched".into(), self.marched as f64), ("march draws".into(), self.draws.len() as f64), ("march passes".into(), self.passes as f64)];
++        s.push(("resident forest updates".into(), self.refreshes as f64));
++        s.push(("march candidates".into(), self.candidates as f64));
+         s.extend(self.meshes.stats());
+         s.extend(self.far.stats());
+         s.extend(self.facts.iter().cloned());

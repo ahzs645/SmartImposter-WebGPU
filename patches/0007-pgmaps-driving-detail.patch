@@ -1,0 +1,570 @@
+diff --git a/harness/src/techniques/forest/light.wgsl b/harness/src/techniques/forest/light.wgsl
+index feec838..a22311c 100644
+--- a/harness/src/techniques/forest/light.wgsl
++++ b/harness/src/techniques/forest/light.wgsl
+@@ -89,6 +89,7 @@ fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+
+ // How far the traced shadow counts at distance t: 1 traced, 0 the canopy's.
+ fn traced_share(t: f32) -> f32 {
++    if (TRACE_ONLY) { return 1.0; } // no canopy textures in full trace mode
+     if (fu.shadow.w < 1.5) { return 0.0; }
+     return 1.0 - clamp((t - fu.shadow.x) / max(fu.shadow.y - fu.shadow.x, 1e-3), 0.0, 1.0);
+ }
+@@ -96,6 +97,43 @@ fn traced_share(t: f32) -> f32 {
+ struct Lit {
+     @location(0) colour: vec4f,
+ }
++// A short split piece with a shaded underside. Keep both ends inside its
++// cell so a neighbouring hash cannot clip a tip. Fade before it is subpixel.
++fn woody_litter(p: vec2f, span: f32, footprint: f32, tint: vec3f) -> vec3f {
++    let edge_width = max(footprint / span, 0.001);
++    let visibility = 1.0 - smoothstep(0.009, 0.035, edge_width);
++    if (visibility <= 0.0) { return tint; }
++    let q = p / span;
++    let cell = floor(q);
++    let seed = hashf(cell + 29.0);
++    if (seed < 0.28) { return tint; }
++    let axis = 6.2831853 * hashf(cell + 73.0);
++    let d = vec2f(cos(axis), sin(axis));
++    let r = fract(q) - 0.5 - 0.22 * (vec2f(hashf(cell), hashf(cell + 19.0)) - 0.5);
++    let x = dot(r, d);
++    let z = dot(r, vec2f(-d.y, d.x));
++    let len = 0.085 + 0.23 * hashf(cell + 38.0);
++    let u = clamp(x / len, -1.0, 1.0);
++    // Uneven taper, a change of direction at a knot, a split end and
++    // an occasional fork. All offsets are fractions of the parent cell.
++    let knot = 0.065 * (seed - 0.64);
++    let y = z - knot * (1.0 - u * u) - 0.033 * abs(x + 0.04)
++        - 0.007 * (vnoise(q * 24.0) - 0.5);
++    let w = (0.003 + 0.011 * seed * seed) * (1.0 - 0.58 * u);
++    let tip = abs(x) - len + 0.014 * vnoise(q * 37.0);
++    let side = select(-1.0, 1.0, knot > 0.0);
++    let fork = max(abs(y - side * (x + 0.04) * 0.49) - 0.40 * w,
++        max(-0.04 - x, x - 0.46 * len));
++    let twig = select(1.0, fork, seed < 0.75);
++    let gap = min(max(tip, abs(y) - w), twig);
++    let shadow = 1.0 - smoothstep(0.0, edge_width + 1.8 * w, gap);
++    let bark = 1.0 - smoothstep(-edge_width, edge_width, gap);
++    let strip = vnoise(vec2f(x * 23.0, y * 135.0) + seed * 9.0);
++    let wood = mix(vec3f(0.046, 0.030, 0.016), vec3f(0.39, 0.255, 0.136),
++        smoothstep(-w, 0.72 * w, y) * (0.24 + 0.65 * strip));
++    return mix(tint * (1.0 - 0.57 * visibility * shadow), wood, visibility * bark);
++}
++
+ // PGMaps supplies classified ground (`category`, PGMaps' SCENE_COVER and 8 for roads) and the
+ // region's dryness (`dry`: 1 the dry Interior's cured bunchgrass and needle litter, 0 the wet
+ // coast's green meadow and moss). Noise adds patches and material variation within a class.
+@@ -132,6 +170,35 @@ fn pgmaps_ground(world: vec3f, slope: f32, cover: f32, category: u32, age: f32,
+         let grain = vnoise(world.xz * 37.0) - 0.5;
+         soil *= 1.0 + 0.48 * grain * (1.0 - smoothstep(0.012, 0.05, footprint));
+     }
++    if (category == 6u) {
++        // Illustrative mineral soil, exposed duff and scattered slash only
++        // within the mapped cut. Age is encoded as years / 20 in the mask.
++        let regrowth = smoothstep(0.02, 0.48, age);
++        let broad = vnoise(world.xz * 0.052 + 27.0);
++        let soil_pattern = 0.55 * broad + 0.45 * patches;
++        let bare = mix(vec3f(0.069, 0.047, 0.029), vec3f(0.234, 0.158, 0.094),
++            smoothstep(0.27, 0.71, soil_pattern));
++        let herbs = smoothstep(0.52, 0.84, 0.7 * broad + 0.3 * patches + 0.49 * regrowth);
++        let base = mix(bare, grass, herbs);
++        soil = mix(soil, base, 0.83 * (1.0 - regrowth));
++        if (footprint < 0.10 && regrowth < 1.0) {
++            let fine = 1.0 - smoothstep(0.018, 0.10, footprint);
++            // Rotate the finer octaves independently. Fade against the
++            // grazing footprint to avoid a regular pattern at the horizon.
++            let local = mat2x2f(0.8, 0.6, -0.6, 0.8) * world.xz;
++            let grit = 1.0 - smoothstep(0.007, 0.045, footprint);
++            let clods = vnoise(local * 1.37 + 0.5 * vnoise(world.xz * 3.7));
++            let chips = vnoise(vec2f(local.y, -local.x) * 8.5 + 0.75 * clods);
++            let mix_soil = 0.33 * patches + 0.44 * clods + 0.23 * chips;
++            let duff = mix(vec3f(0.049, 0.035, 0.019), vec3f(0.24, 0.153, 0.084),
++                smoothstep(0.23, 0.75, mix_soil));
++            let loose = mix(soil, duff, (1.0 - herbs) * 0.70)
++                * (0.91 + grit * (0.29 * (chips - 0.5) + 0.22 * (vnoise(world.xz * 43.0) - 0.5)));
++            let twigs = woody_litter(world.xz + 17.0, 0.78, footprint, loose);
++            let debris = woody_litter(world.xz, 2.8, footprint, twigs);
++            soil = mix(soil, debris, fine * (1.0 - regrowth) * (1.0 - 0.68 * herbs));
++        }
++    }
+     if (frame.style.z != 0u) {
+         // Rain darkens exposed soil and rock more than the sheltered floor.
+         let wet = (1.0 - 0.58 * cover) * (0.68 + 0.32 * patches);
+@@ -159,9 +226,14 @@ fn fs(@builtin(position) fc: vec4f) -> Lit {
+     let id = textureLoad(g3, px, 0).xy;
+     let kind = id.y & 15u;
+     // During travel blend into the existing stand lighting model.
+-    let travel = fu.jit.z * smoothstep(350.0, 1000.0, t);
++    let travel = select(fu.jit.z * smoothstep(350.0, 1000.0, t), 0.0, TRACE_ONLY);
+     let w_trace = traced_share(t) * (1.0 - travel);
+-    let shadows_on = fu.shadow.w > 0.5;
++    let shadows_on = TRACE_ONLY || fu.shadow.w > 0.5;
++    // In automatic half-resolution navigation, keep the full trace near
++    // the eye and smoothly hand off to the inventory mask and baked sky
++    // openness. A full frame or a custom shadow mode never takes this path.
++    let estimate = select(0.0, smoothstep(160.0, 470.0, t),
++        fu.jit.w > 0.5 && TRACE_ONLY && frame.counters.w == 0u);
+     var out: Lit;
+
+     if (kind == 0u) {
+@@ -196,13 +268,13 @@ fn fs(@builtin(position) fc: vec4f) -> Lit {
+         var ao = 1.0 - 0.6 * cover;
+         var crown_share = 0.0;
+         var crown_col = vec3f(0.0);
+-        if (inside) {
++        if (inside && estimate < 1.0) {
+             let kept = select(1.0, canopy_keep(cu.opt1, t), fu.thin.x > 0.5);
+-            let need_model = fu.shadow.z > 0.5 || fu.thin.x > 0.5 || (shadows_on && w_trace < 1.0);
++            let need_model = !TRACE_ONLY && (fu.shadow.z > 0.5 || fu.thin.x > 0.5 || (shadows_on && w_trace < 1.0));
+             var ff: FarForest;
+             if (need_model) { ff = far_forest(world, n, -d, 1.0 - kept); }
+-            if (fu.shadow.z > 0.5) { ao = ff.sky; }
+-            if (fu.thin.x > 0.5) {
++            if (!TRACE_ONLY && fu.shadow.z > 0.5) { ao = ff.sky; }
++            if (!TRACE_ONLY && fu.thin.x > 0.5) {
+                 crown_share = ff.crown;
+                 crown_col = ff.colour * E + ff.ambient;
+             }
+@@ -216,9 +288,9 @@ fn fs(@builtin(position) fc: vec4f) -> Lit {
+                         let so = world + n * (min(0.003, t * 2e-3) + t * 1.5e-4 + 1.5e-5);
+                         s_trace = trace_grid(so);
+                     }
+-                    if (travel > 0.0) {
++                    if (!TRACE_ONLY && travel > 0.0) {
+                         s_canopy = ff.ground_sun;
+-                    } else if (w_trace < 1.0) {
++                    } else if (!TRACE_ONLY && w_trace < 1.0) {
+                         let o = world + L * (0.05 + t * 2e-4) + vec3f(0.0, 0.05, 0.0);
+                         s_canopy = canopy_march(o, L) * hazel_march(o, L, t);
+                         s_canopy = mix(s_canopy, ff.ground_sun, smoothstep(cu.opt2.z, cu.opt2.w, t));
+@@ -227,6 +299,9 @@ fn fs(@builtin(position) fc: vec4f) -> Lit {
+                 }
+             }
+         }
++        if (inside && estimate > 0.0) {
++            sun = mix(sun, select(0.0, 1.0 - 0.92 * cover, ndl > 0.0), estimate);
++        }
+         var sh = sun;
+         if (shadows_on && frame.counters.w == 5u && ndl <= 0.0) { sh = 0.0; }
+         let sky_up = vec3f(0.13, 0.20, 0.36);
+@@ -294,7 +369,7 @@ fn fs(@builtin(position) fc: vec4f) -> Lit {
+         wants_sun = dot(n_dir, L) > 0.0 || (leafy && info.frame.w < 1.5);
+     }
+     var sun = 1.0;
+-    if (shadows_on && wants_sun) {
++    if (shadows_on && wants_sun && estimate < 1.0) {
+         var s_trace = 1.0;
+         var s_canopy = 1.0;
+         if (w_trace > 0.0) {
+@@ -309,9 +384,9 @@ fn fs(@builtin(position) fc: vec4f) -> Lit {
+             }
+             s_trace = trace_grid(so);
+         }
+-        if (travel > 0.0) {
++        if (!TRACE_ONLY && travel > 0.0) {
+             s_canopy = far_forest(world, vec3f(0.0, 1.0, 0.0), -d, 1.0).crown_lit;
+-        } else if (w_trace < 1.0) {
++        } else if (!TRACE_ONLY && w_trace < 1.0) {
+             // technique `canopy`'s plant shadow: the ray starts a tenth of the crown's width
+             // towards the sun (its own crown is in the height map), and far away hands over to
+             // the model's sunlit share of a crown in the stand
+@@ -326,6 +401,11 @@ fn fs(@builtin(position) fc: vec4f) -> Lit {
+         }
+         sun = mix(s_canopy, s_trace, w_trace);
+     }
++    if (estimate > 0.0 && wants_sun) {
++        let sky_open = clamp(vb.x + 2.0 * (vb.z - 0.5), 0.0, 1.0);
++        let exposure = select(0.24 + 0.55 * sky_open, 0.68, kind == KIND_MESH);
++        sun = mix(sun, exposure, estimate);
++    }
+
+     if (kind == KIND_MESH) {
+         // ---- main.rgen's light of a triangle hit (t5_near.wgsl's, with the shadow)
+diff --git a/harness/src/techniques/forest/live.rs b/harness/src/techniques/forest/live.rs
+new file mode 100644
+index 0000000..804ae72
+--- /dev/null
++++ b/harness/src/techniques/forest/live.rs
+@@ -0,0 +1,134 @@
++//! Sparse edits for a live v2 stand. Morton leaves are contiguous in instance
++//! order. Their offsets shift on insertion, even well outside a changed tile.
++use super::{plant_boxes, Grid, Instance, Quadtree, World};
++use crate::techniques::ts_shadows::build::NOTHING;
++
++pub(super) struct LiveGrid {
++    pub instances: Vec<Instance>,
++    pub grid: Grid,
++}
++
++const REMOVED: u32 = u32::MAX;
++const INDEX: u32 = 0x00ff_ffff;
++
++impl LiveGrid {
++    pub fn retain(instances: Vec<Instance>, grid: Grid) -> Option<Self> {
++        // Avoid keeping a second full-size copy for a static scene or an
++        // exceptionally large drive. A cache miss just uses the old builder.
++        let bytes = instances.len() * std::mem::size_of::<Instance>()
++            + 4 * (grid.start.len() + grid.items.len() + grid.hmax.len());
++        let live = js_sys::Reflect::get(&js_sys::global(), &"siLiveTiles".into())
++            .ok().and_then(|v| v.as_bool()).unwrap_or(false);
++        (live && bytes <= 64 * 1024 * 1024).then_some(Self { instances, grid })
++    }
++
++    pub fn update(&self, world: &World, old: &Quadtree, new: &Quadtree, inst: &[Instance])
++        -> Option<(Grid, usize)>
++    {
++        let g = &self.grid;
++        let n = g.n as usize;
++        if old.levels[0].len() != new.levels[0].len() || inst.len() > 1 << 24 {
++            return None;
++        }
++        let mut remap = vec![REMOVED; self.instances.len()];
++        let mut inserted = Vec::new();
++        let mut changed = 0;
++        for (a, b) in old.levels[0].iter().zip(&new.levels[0]) {
++            if a.count == 0 && b.count == 0 { continue; }
++            let oa = a.first as usize..(a.first + a.count) as usize;
++            let nb = b.first as usize..(b.first + b.count) as usize;
++            if a.count == b.count && bytemuck::cast_slice::<_, u8>(&self.instances[oa.clone()])
++                == bytemuck::cast_slice::<_, u8>(&inst[nb.clone()]) {
++                for (slot, i) in remap[oa].iter_mut().zip(nb) { *slot = i as u32; }
++            } else {
++                changed += oa.len() + nb.len();
++                inserted.extend(nb);
++            }
++        }
++        if changed > (inst.len() / 3).max(4096) { return None; }
++
++        // A cell owns every box intersecting it, including trees whose bases
++        // are in another leaf. Re-bin only insertions. Handle deletions by
++        // visiting the old references, so an empty cell loses its old top.
++        let boxes = plant_boxes(inst, world.variants);
++        let mut adds = Vec::new();
++        let at = |x: f32, origin: f32| ((x - origin) / g.cell).floor() as usize;
++        for i in inserted {
++            let (a, b) = boxes.get(i);
++            if a[0] < g.min[0] || a[2] < g.min[1] ||
++                b[0] > g.min[0] + g.n as f32 * g.cell ||
++                b[2] > g.min[1] + g.n as f32 * g.cell { return None; }
++            for z in at(a[2], g.min[1]).min(n-1)..=at(b[2], g.min[1]).min(n-1) {
++                for x in at(a[0], g.min[0]).min(n-1)..=at(b[0], g.min[0]).min(n-1) {
++                    if adds.len() >= 1_000_000 { return None; }
++                    adds.push(((z * n + x) as u32, i as u32));
++                }
++            }
++        }
++        adds.sort_unstable();
++        let mut it = adds.into_iter().peekable();
++        let mut start = Vec::with_capacity(g.start.len());
++        let mut items = Vec::with_capacity(g.items.len() + it.len());
++        let mut hmax = g.hmax.clone();
++        let mut dirty = Vec::new();
++        let (mut occupied, mut most) = (0, 0);
++        let mut heights = Vec::new();
++        for c in 0..n*n {
++            let offset = items.len();
++            start.push(offset as u32);
++            let mut edit = false;
++            for &item in &g.items[g.start[c] as usize..g.start[c + 1] as usize] {
++                let next = remap[(item & INDEX) as usize];
++                if next == REMOVED { edit = true; }
++                else { items.push((item & !INDEX) | next); }
++            }
++            while it.peek().is_some_and(|&(cell, _)| cell == c as u32) {
++                items.push(it.next().unwrap().1);
++                edit = true;
++            }
++            let len = (items.len() - offset) as u32;
++            occupied += u32::from(len != 0);
++            most = most.max(len);
++            if !edit { continue; }
++            dirty.push(c);
++            let list = &mut items[offset..];
++            list.sort_unstable_by_key(|item| item & INDEX);
++            heights.clear();
++            let mut top = NOTHING;
++            for &item in list.iter() {
++                let y = boxes.get((item & INDEX) as usize).1[1];
++                top = top.max(y);
++                heights.push(y);
++            }
++            hmax[c] = top;
++            for (item, &y) in list.iter_mut().zip(&heights) {
++                let under = ((top - y) / 0.25).floor().clamp(0.0, 255.0) as u32;
++                *item = (*item & INDEX) | under << 24;
++            }
++        }
++        start.push(items.len() as u32);
++        let touched = dirty.len();
++        // Maxima can decrease on eviction. Recompute each touched parent
++        // from its children, all the way to the global ray termination bound.
++        for k in 1..g.levels as usize {
++            let pn = g.level_n[k - 1] as usize;
++            let m = g.level_n[k] as usize;
++            for c in &mut dirty { *c = (*c / pn / 4) * m + (*c % pn) / 4; }
++            dirty.sort_unstable();
++            dirty.dedup();
++            for &c in &dirty {
++                let (x, z) = ((c % m) * 4, (c / m) * 4);
++                let mut top = NOTHING;
++                for j in z..(z+4).min(pn) {
++                    for i in x..(x+4).min(pn) {
++                        top = top.max(hmax[g.level_off[k-1] as usize + j * pn + i]);
++                    }
++                }
++                hmax[g.level_off[k] as usize + c] = top;
++            }
++        }
++        let top = hmax[g.level_off[g.levels as usize - 1] as usize..]
++            .iter().copied().fold(NOTHING, f32::max);
++        Some((Grid { start, items, hmax, top, occupied, most, ..*g }, touched))
++    }
++}
+diff --git a/harness/src/techniques/forest/march.wgsl b/harness/src/techniques/forest/march.wgsl
+index d71cce4..81aa534 100644
+--- a/harness/src/techniques/forest/march.wgsl
++++ b/harness/src/techniques/forest/march.wgsl
+@@ -190,15 +190,13 @@ fn in_frame(uv: vec2f) -> bool { return all(uv >= vec2f(0.0)) && all(uv <= vec2f
+
+ const SHELL: f32 = 0.12;
+
+-fn solid(m: Ctx, cell: vec2f, s: vec3f) -> bool {
+-    if (!in_frame(s.xy)) { return false; }
++// Return the crossing coverage with the depth test. During bisection the
++// upper endpoint is always a hit, so keep its sample instead of fetching twice.
++fn crossing(m: Ctx, cell: vec2f, s: vec3f) -> f32 {
++    if (!in_frame(s.xy)) { return 0.0; }
+     let dz = textureSampleLevel(atlas_depth, atlas_sampler, atlas_uv(m, cell, s.xy), m.layer, m.march_lod).rg;
+     let h = dz.x * 2.0 - 1.0;
+-    return dz.y > 0.02 && s.z <= h && s.z >= h - SHELL;
+-}
+-fn coverage_at(m: Ctx, cell: vec2f, uv: vec2f) -> f32 {
+-    if (!in_frame(uv)) { return 0.0; }
+-    return textureSampleLevel(atlas_depth, atlas_sampler, atlas_uv(m, cell, uv), m.layer, m.march_lod).g;
++    return select(0.0, dz.y, s.z <= h && s.z >= h - SHELL);
+ }
+
+ struct Hit { hit: bool, t: f32, uv: vec2f }
+@@ -245,7 +243,8 @@ fn march_frame(info: VariantInfo, m: Ctx, cell: vec2f, o: vec3f, d: vec3f, t0: f
+     var inside = false;
+     for (var i = i_first; i <= i_last; i++) {
+         let t = t0 + dt * f32(i);
+-        let sol = solid(m, cell, A + B * t);
++        var cov = crossing(m, cell, A + B * t);
++        let sol = cov > 0.02;
+         if (inside || i == 0) {
+             inside = sol;
+             t_prev = t;
+@@ -256,10 +255,11 @@ fn march_frame(info: VariantInfo, m: Ctx, cell: vec2f, o: vec3f, d: vec3f, t0: f
+             var hi = t;
+             for (var k = 0; k < 6; k++) {
+                 let mid = 0.5 * (lo + hi);
+-                if (solid(m, cell, A + B * mid)) { hi = mid; } else { lo = mid; }
++                let sample_cov = crossing(m, cell, A + B * mid);
++                if (sample_cov > 0.02) { hi = mid; cov = sample_cov; } else { lo = mid; }
+             }
+             let sc = A + B * hi;
+-            if (coverage_at(m, cell, sc.xy) > m.thr) { return Hit(true, hi, sc.xy); }
++            if (cov > m.thr) { return Hit(true, hi, sc.xy); }
+             inside = true;
+         }
+         t_prev = t;
+diff --git a/harness/src/techniques/tz_forest.rs b/harness/src/techniques/tz_forest.rs
+index f8ae3df..a483524 100644
+--- a/harness/src/techniques/tz_forest.rs
++++ b/harness/src/techniques/tz_forest.rs
+@@ -21,6 +21,9 @@
+ mod near_data;
+ #[path = "forest/near.rs"]
+ mod near;
++#[path = "forest/live.rs"]
++mod live;
++use live::LiveGrid;
+
+ use super::t5_canopy::{axis, build_height, f32s, generated_crowns, parse_tables, texture, u32_at, upload_rgba16, CanopyU, GOLIT};
+ use super::t5_near::temporal::Temporal;
+@@ -335,6 +338,20 @@ struct Canopy {
+     megabytes: f64,
+ }
+
++// In PGMaps full trace mode the fixed inventory mask supplies diffuse shade.
++// No height, density or crown table is sampled. Keep valid, tiny bindings for
++// the shared layout instead of rebuilding unused maps for each road tile.
++fn empty_canopy(ctx: &Ctx) -> Canopy {
++    let tex = texture(ctx, "forest unused canopy", 1, 1, wgpu::TextureFormat::Rgba16Float);
++    let view = || tex.create_view(&Default::default());
++    Canopy {
++        height: view(), hazel: view(), dens0: view(), dens1: view(),
++        tables: ctx.buffer_with("unused tables", wgpu::BufferUsages::STORAGE, &[0; 16]),
++        cu: ctx.buffer_with("unused canopy", wgpu::BufferUsages::UNIFORM, bytemuck::bytes_of(&CanopyU::zeroed())),
++        megabytes: 0.0,
++    }
++}
++
+ /// Technique `canopy`'s shading data (t5_canopy.rs Canopy::new, the same code): the canopy
+ /// height map and its pyramid of maxima, the hazel's map, the stand's density maps and the crown
+ /// tables cut at this run's sun, and its uniform block with its default switches.
+@@ -623,20 +640,41 @@ impl ForestBuffers {
+         }
+     }
+
+-    fn upload(&mut self, ctx: &Ctx, inst: &[Instance], g: &Grid) {
++    fn upload(&mut self, ctx: &Ctx, inst: &[Instance], g: &Grid, old: Option<&LiveGrid>) {
+         // Growing a single storage buffer only changes its bind group. A
+         // smaller replacement uses the original allocation and updated counts.
+-        let write = |buf: &mut wgpu::Buffer, name: &str, data: &[u8]| {
++        // Keep matching prefixes and suffixes on the device. Four-byte
++        // alignment is mandatory for queue.write_buffer. A shifted suffix
++        // after a length change must be sent at its new offsets as well.
++        let write = |buf: &mut wgpu::Buffer, name: &str, data: &[u8], prev: Option<&[u8]>| {
+             if data.len() as u64 > buf.size() {
+                 *buf = ctx.buffer_with(name, wgpu::BufferUsages::STORAGE, data);
+-            } else if !data.is_empty() {
+-                ctx.queue.write_buffer(buf, 0, data);
++                return;
+             }
++            let mut begin = 0;
++            let mut end = data.len();
++            if let Some(prev) = prev {
++                let common = end.min(prev.len());
++                while begin + 1024 <= common && data[begin..begin+1024] == prev[begin..begin+1024] {
++                    begin += 1024;
++                }
++                if end <= prev.len() {
++                    while end >= begin + 1024 && data[end-1024..end] == prev[end-1024..end] {
++                        end -= 1024;
++                    }
++                    if data[begin..end] == prev[begin..end] { return; }
++                }
++            }
++            if begin < end { ctx.queue.write_buffer(buf, begin as u64, &data[begin..end]); }
+         };
+-        write(&mut self.march_instances, "forest plants", bytemuck::cast_slice(inst));
+-        write(&mut self.cell_start, "forest grid cell starts", bytemuck::cast_slice(&g.start));
+-        write(&mut self.cell_items, "forest grid tree references", bytemuck::cast_slice(&g.items));
+-        write(&mut self.cell_hmax, "forest grid cell tops", bytemuck::cast_slice(&g.hmax));
++        write(&mut self.march_instances, "forest plants", bytemuck::cast_slice(inst),
++            old.map(|o| bytemuck::cast_slice(&o.instances)));
++        write(&mut self.cell_start, "forest grid cell starts", bytemuck::cast_slice(&g.start),
++            old.map(|o| bytemuck::cast_slice(&o.grid.start)));
++        write(&mut self.cell_items, "forest grid tree references", bytemuck::cast_slice(&g.items),
++            old.map(|o| bytemuck::cast_slice(&o.grid.items)));
++        write(&mut self.cell_hmax, "forest grid cell tops", bytemuck::cast_slice(&g.hmax),
++            old.map(|o| bytemuck::cast_slice(&o.grid.hmax)));
+         Self::grid_params(&mut self.params, g);
+         ctx.queue.write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&self.params));
+     }
+@@ -645,6 +683,10 @@ impl ForestBuffers {
+ pub struct Forest {
+     buffers: ForestBuffers,
+     refreshes: u32,
++    live: Option<LiveGrid>,
++    touched: Option<usize>,
++    canopy: Canopy,
++    trace_only: bool,
+     travel_shadows: bool,
+     cfg: Config,
+     temporal: Temporal,
+@@ -749,7 +791,10 @@ impl Forest {
+
+         // ---- the canopy first: its height map is the largest thing built in memory
+         let t0 = now();
+-        let canopy = canopy_data(ctx, world, &cfg);
++        let travel_shadows = near_data::url_param("travelShadows").as_deref() == Some("1");
++        let trace_only = world.scene.has_widths() && !travel_shadows && !cfg.thin && cfg.gnd == 0
++            && cfg.shadow == 2 && cfg.dist == 1.0e6 && cfg.fade == 1.0e6;
++        let canopy = if trace_only { empty_canopy(ctx) } else { canopy_data(ctx, world, &cfg) };
+         facts.push(("canopy build ms".into(), now() - t0));
+         facts.push(("canopy gpu megabytes".into(), canopy.megabytes));
+
+@@ -780,13 +825,13 @@ impl Forest {
+         let g = Grid::build(&plant_boxes(&inst, world.variants), 8.0);
+         facts.push(("grid build ms".into(), now() - t0));
+         facts.push(("grid megabytes".into(), (g.start.len() * 4 + g.items.len() * 4 + g.hmax.len() * 4) as f64 / 1e6));
+-        drop(inst);
++
+         let mut params = Params::zeroed();
+         ForestBuffers::grid_params(&mut params, &g);
+         let cell_start = ctx.buffer_with("forest grid cell starts", storage, bytemuck::cast_slice(&g.start));
+         let cell_items = ctx.buffer_with("forest grid tree references", storage, bytemuck::cast_slice(&g.items));
+         let cell_hmax = ctx.buffer_with("forest grid cell tops", storage, bytemuck::cast_slice(&g.hmax));
+-        drop(g);
++        let live = LiveGrid::retain(inst, g);
+
+         // ---- per variant
+         let fu_buf = d.create_buffer(&wgpu::BufferDescriptor { label: Some("forest uniform"), size: std::mem::size_of::<ForestU>() as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+@@ -1002,7 +1047,7 @@ impl Forest {
+             .replace("-> Far {", "-> FarForest {")
+             .replace("var f: Far;", "var f: FarForest;");
+         let light_src = format!(
+-            "{shared}\n{}\n{}\n{}\n{shadow_fns}\n{ground_fns}\n{canopy_fns}",
++            "const TRACE_ONLY: bool = {trace_only};\n{shared}\n{}\n{}\n{}\n{shadow_fns}\n{ground_fns}\n{canopy_fns}",
+             include_str!("t5_canopy_common.wgsl"),
+             include_str!("canopy_go.wgsl"),
+             include_str!("forest/light.wgsl").replace("const OPT_NS: u32 = 16u;", &format!("const OPT_NS: u32 = {}u;", cfg.ns))
+@@ -1036,7 +1081,7 @@ impl Forest {
+         Forest {
+             buffers,
+             refreshes: 0,
+-            travel_shadows: near_data::url_param("travelShadows").as_deref() == Some("1"),
++            travel_shadows, canopy, trace_only, live, touched: None,
+             cfg,
+             temporal,
+             fu_buf,
+@@ -1073,11 +1118,16 @@ impl Technique for Forest {
+         let (tree, inst, plants) = Quadtree::forest(world, &self.far, pixel_angle);
+         let sort_ms = now() - start;
+         let t0 = now();
+-        let grid = Grid::build(&plant_boxes(&inst, world.variants), 8.0);
++        let sparse = self.live.as_ref().and_then(|cache| cache.update(world, &self.tree, &tree, &inst));
++        self.touched = sparse.as_ref().map(|(_, cells)| *cells);
++        let grid = match sparse {
++            Some((g, _)) => g,
++            None => Grid::build(&plant_boxes(&inst, world.variants), 8.0),
++        };
+         let grid_ms = now() - t0;
+         let grid_mb = ((grid.start.len() + grid.items.len() + grid.hmax.len()) * 4) as f64 / 1e6;
+-        self.buffers.upload(ctx, &inst, &grid);
+-        drop((inst, grid));
++        self.buffers.upload(ctx, &inst, &grid, self.live.as_ref());
++        self.live = LiveGrid::retain(inst, grid);
+         if (plants.len() * 8) as u64 > self.march_plants.size() {
+             self.march_plants = Self::pair_buffer(ctx, plants.len());
+         }
+@@ -1085,11 +1135,11 @@ impl Technique for Forest {
+         self.plant_numbers = plants;
+         self.meshes.reindex(world);
+         let t0 = now();
+-        let canopy = canopy_data(ctx, world, &self.cfg);
+-        (self.march_bind, self.light_binds) = self.buffers.bind(ctx, world, &self.fu_buf, &self.g_views, &canopy);
++        if !self.trace_only { self.canopy = canopy_data(ctx, world, &self.cfg); }
++        (self.march_bind, self.light_binds) = self.buffers.bind(ctx, world, &self.fu_buf, &self.g_views, &self.canopy);
+         for (key, value) in &mut self.facts {
+             match key.as_str() {
+-                "canopy build ms" => *value = now() - t0,
++                "canopy build ms" => *value = if self.trace_only { 0.0 } else { now() - t0 },
+                 "march sort ms" => *value = sort_ms,
+                 "grid build ms" => *value = grid_ms,
+                 "grid megabytes" => *value = grid_mb,
+@@ -1109,8 +1159,9 @@ impl Technique for Forest {
+         // (a point at pixel q appears at q + (j.x, -j.y): this frame's ray through a pixel centre
+         // p is the unmoved ray through p + (-j.x, j.y))
+         let t = &ctx.targets;
+-        let travel = self.travel_shadows && (t.width != t.depth.width() || t.height != t.depth.height());
+-        self.fu.jit = [-j.x, j.y, if travel { 1.0 } else { 0.0 }, 0.0];
++        let moving = t.width != t.depth.width() || t.height != t.depth.height();
++        let travel = self.travel_shadows && moving;
++        self.fu.jit = [-j.x, j.y, if travel { 1.0 } else { 0.0 }, if moving { 1.0 } else { 0.0 }];
+         ctx.queue.write_buffer(&self.fu_buf, 0, bytemuck::bytes_of(&self.fu));
+         if frame.still == 0 {
+             self.meshes.gather(ctx, world, frame, self.cfg.lod, self.cfg.band, self.cfg.k);
+@@ -1236,6 +1287,9 @@ impl Technique for Forest {
+
+     fn stats(&self) -> Vec<(String, f64)> {
+         let mut s = vec![("instances marched".into(), self.marched as f64), ("march draws".into(), self.draws.len() as f64), ("march passes".into(), self.passes as f64)];
++        s.push(("trace only".into(), u32::from(self.trace_only) as f64));
++        s.push(("shadow cells refreshed".into(), self.touched.map_or(-1.0, |n| n as f64)));
++        s.push(("shadow cells cached".into(), self.live.as_ref().map_or(0.0, |l| (l.grid.n * l.grid.n) as f64)));
+         s.push(("resident forest updates".into(), self.refreshes as f64));
+         s.push(("march candidates".into(), self.candidates as f64));
+         s.extend(self.meshes.stats());

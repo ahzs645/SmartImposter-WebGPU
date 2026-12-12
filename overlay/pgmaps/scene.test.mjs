@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { exampleScene } from './example.mjs'
-import { encodeForest, lightFor, prepareScene, regionOf } from './scene.mjs'
+import { applyTileUpdates, encodeInstanceUpdate, encodeForest, lightFor, prepareScene, regionOf } from './scene.mjs'
 
 const variant = { id: 'spruce', width: 6, height: 16 }
 const fields = ['x', 'y', 'z', 'species', 'height', 'crownWidth', 'tone']
@@ -141,8 +141,10 @@ test('partitions upright trees, debris/stumps/snags, and tilted lying stems in S
   // Verify tilted records carry non-zero up_x / up_z vectors and finite positive widths.
   const tiltedStart = 48 + 5 * 24
   const logOff = tiltedStart + 32 // second tilted record is the east-pointing log (heading 90°)
-  assert(view.getFloat32(logOff + 24, true) > 0.7, 'east-pointing log should have positive up_x')
-  assert(Math.abs(view.getFloat32(logOff + 28, true)) < 0.05, 'east-pointing log should have ~0 up_z')
+  assert(view.getFloat32(logOff + 20, true) > 0.7, 'east-pointing log should have positive up_x')
+  assert(Math.abs(view.getFloat32(logOff + 24, true)) < 0.05, 'east-pointing log should have ~0 up_z')
+  assert.equal(view.getUint32(tiltedStart + 28, true) & 255, 5, 'felled variant in the Rust data slot')
+  assert.equal(view.getUint32(logOff + 28, true) & 255, 4, 'log variant in the Rust data slot')
   const widthStart = tiltedStart + 2 * 32 + prepared.mask.data.length
   assert.equal(encoded.bytes.length, widthStart + 7 * 4)
   for (let i = 0; i < 7; i++) {
@@ -351,4 +353,123 @@ test('only rain wets bare ground, independent of cloud cover and lake wind', () 
   assert.deepEqual(lightFor({ ...env, weather: 'rain' }), { ...dry, wetGround: true })
   assert.equal(lightFor({ ...env, weather: 'rain', ground: 'snow' }).wetGround, false)
   assert.equal(lightFor({ ...env, weather: 'snow' }).wetGround, false)
+})
+
+test('queued updates retain unrelated additions, skip retries and preserve the ground on eviction', () => {
+  const world = prepareScene(smallScene(), [variant])
+  const resident = new Map()
+  const add = (x, width = 5) => ({
+    fields, species: ['spruce'], add: [{ x, y: 0, data: [x, 0, 220, 0, 17, width, 0.8] }],
+  })
+  const pair = applyTileUpdates(world, resident, [add(1), add(2)])
+  assert.equal(resident.size, 0)
+  assert.equal(pair.size, 2)
+  assert.equal(applyTileUpdates(world, pair, [add(1)]), pair)
+  const next = applyTileUpdates(world, pair, [{ remove: ['1/0'] }, add(2, 7), add(3)])
+  assert.deepEqual([...next.keys()], ['2/0', '3/0'])
+  assert.equal(next.get('2/0')[0].width, 7)
+  assert.equal(pair.get('2/0')[0].width, 5)
+  for (const tiles of [resident, pair, next]) {
+    const full = encodeForest(world, tiles)
+    const update = encodeInstanceUpdate(world, tiles)
+    const offset = 48 + full.upright * 24 + full.tilted * 32
+    assert.equal(new DataView(update.bytes.buffer).getUint32(32, true), 0)
+    assert.equal(full.bytes.length - update.bytes.length, world.mask.data.length)
+    assert.deepEqual(update.bytes.subarray(0, 32), full.bytes.subarray(0, 32))
+    assert.deepEqual(update.bytes.subarray(36, offset), full.bytes.subarray(36, offset))
+    assert.deepEqual(update.bytes.subarray(offset), full.bytes.subarray(offset + world.mask.data.length))
+  }
+})
+
+const cutVariants = [
+  variant,
+  { id: 'log', kind: 4, width: 0.42, height: 12 },
+  { id: 'stump', kind: 4, width: 0.45, height: 0.45 },
+  { id: 'debris', kind: 4, width: 4, height: 1.1 },
+]
+function freshCut() {
+  const src = smallScene()
+  const side = 101
+  src.terrain = {
+    west: -100, south: -100, spacing: 2, columns: side, rows: side,
+    heights: Array.from({ length: side ** 2 }, (_, k) => 200 + (k % side) * 0.25),
+    canopy: Array(side ** 2).fill(0),
+    cover: Array(side ** 2).fill(0),
+  }
+  src.openings = [{
+    rings: [
+      [[-70, -70], [70, -70], [70, 70], [-70, 70]],
+      [[-20, -20], [20, -20], [20, 20], [-20, 20]],
+    ],
+    retainedShare: 0, ageYears: 1,
+  }]
+  src.water = [{ rings: [[[-80, 45], [80, 45], [80, 85], [-80, 85]]] }]
+  src.roadScars = [{ ring: [[32, -80], [42, -80], [42, 80], [32, 80]] }]
+  src.liveTreeTiles = { route: [[0, -90], [0, 90]], size: 128 }
+  return src
+}
+
+test('seats repeatable cutblock wood from the low end, respecting islands, water, roads and route clearance', () => {
+  const input = freshCut()
+  const prepared = prepareScene(input, cutVariants)
+  const pieces = prepared.understory
+  assert.deepEqual(pieces, prepareScene(input, cutVariants).understory)
+  assert.deepEqual(new Set(pieces.map(p => p.variant.id)), new Set(['log', 'stump', 'debris']))
+  const logs = pieces.filter(p => p.tilted)
+  assert(logs.length > 10)
+  const forest = encodeForest(prepared)
+  assert.equal(forest.tilted, logs.length)
+  assert.equal(forest.count, pieces.length + input.trees.count)
+  const check = (x, y) => {
+    assert(Math.abs(x) <= 70 && Math.abs(y) <= 70 && y < 45 && Math.abs(x) >= 5)
+    assert(Math.max(Math.abs(x), Math.abs(y)) >= 20 && (x < 32 || x > 42))
+  }
+  for (const p of pieces) {
+    check(p.x, p.y)
+    const height = prepared.terrain.coverage(p.x, p.y)
+    if (!p.tilted) {
+      assert.equal(p.z, height)
+      continue
+    }
+    const dx = p.upX * p.height, dy = -p.upZ * p.height
+    assert(dx >= 0)
+    assert(Math.abs(p.z - height - p.width * 0.42) < 1e-5)
+    const rise = p.height * Math.sqrt(Math.max(0, 1 - p.upX ** 2 - p.upZ ** 2))
+    assert(Math.abs(rise - dx * 0.125) < 1e-5)
+    check(p.x + dx, p.y + dy)
+  }
+})
+
+test('does not infer fresh wood from unknown, partial or older openings or duplicate supplied wood', () => {
+  for (const changes of [{ retainedShare: null }, { retainedShare: 0.25 }, { ageYears: null }, { ageYears: 7 }]) {
+    const src = freshCut()
+    Object.assign(src.openings[0], changes)
+    assert.deepEqual(prepareScene(src, cutVariants).understory, [])
+  }
+  const src = freshCut()
+  src.debris = { fields: ['x', 'y', 'z', 'footprint'], count: 1, data: [-40, 0, 210, 2.2] }
+  const withPile = prepareScene(src, cutVariants)
+  assert.equal(withPile.props.filter(p => p.variant.id === 'debris').length, 1)
+  assert(withPile.understory.length && withPile.understory.every(p => p.variant.id !== 'debris'))
+  src.treated = { fields: ['x', 'y', 'z', 'kind', 'length', 'diameter', 'heading'],
+    kinds: ['stump'], count: 1, data: [25, 0, 220, 0, 0.35, 0.5, 0] }
+  assert.deepEqual(prepareScene(src, cutVariants).understory, [])
+})
+
+test('retains canopy closure and adds smaller regional clumps under the same budget', () => {
+  const src = freshCut()
+  src.openings = []
+  src.terrain.canopy.fill(0.58)
+  src.origin.lng = -128
+  const variants = [variant, ...['swordFern','brackenFern','huckleberry','dryGrass'].map(id =>
+    ({ id, width: 1.2, height: 1, kind: 2 }))]
+  const wet = prepareScene(src, variants)
+  assert(wet.understory.some(p => p.variant.id === 'swordFern' && p.height < 0.4))
+  assert(wet.understory.every(p => p.variant.id !== 'dryGrass' && (p.y < 45.2 || p.y > 84.8 || Math.abs(p.x) > 79.8) && Math.hypot(p.x, Math.max(0, Math.abs(p.y) - 90)) >= 5))
+  assert(wet.props.length + wet.understory.length <= 45000)
+  assert(src.terrain.canopy.every(value => value === 0.58))
+  src.origin.lng = -121
+  const dry = prepareScene(src, variants)
+  assert(dry.understory.some(p => p.variant.id === 'dryGrass' && p.height < 0.4))
+  assert(dry.understory.every(p => !p.variant.id.endsWith('Fern')))
 })

@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { brotliDecompressSync } from 'node:zlib'
-import { bakePack } from './bake.mjs'
+import { bakePack, downsample } from './bake.mjs'
 import { exampleModels } from './example.mjs'
 
 function decodeBc4Block(buf, off) {
@@ -181,4 +181,28 @@ test('a limb inside a crown is pulled toward its axis, its length kept', async (
   // Full bark (a stem) and textured cards are left alone.
   const stem = Float32Array.from(points, (p) => p[0])
   assert.equal(thinLimbs(stem, py.slice(), pz.slice(), new Float32Array(6).fill(1), uvs, indices), 0)
+})
+
+test('filters encoded albedo in linear light without changing coverage or averaging empty background', () => {
+  // Equal areas of black and white reflect half the energy of white.
+  // Blue is constant on the plant. The empty texels carry arbitrary RGB.
+  const src = {
+    size: 2,
+    rgb: Uint8Array.of(0, 128, 90, 255, 64, 90, 250, 250, 255, 0, 0, 0),
+    cov: Uint8Array.of(255, 255, 0, 0),
+    aoLeaf: Uint8Array.of(80, 0, 120, 255, 0, 0, 0, 0),
+    visRB: new Uint8Array(8),
+    nrm: new Int8Array(12),
+    depthByte: Uint8Array.of(90, 110, 0, 0),
+  }
+  const half = downsample(src)
+  assert.deepEqual([...half.rgb], [180, 101, 90])
+  assert.equal(half.cov[0], 128)
+  assert.equal(half.depthByte[0], 100)
+  assert.deepEqual([...half.aoLeaf], [100, 128])
+
+  src.cov.set([192, 64, 0, 0])
+  assert.deepEqual([...downsample(src).rgb], [128, 115, 90])
+  src.cov.fill(0)
+  assert.deepEqual([...downsample(src).rgb], [0, 0, 0])
 })

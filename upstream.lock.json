@@ -106,6 +106,74 @@
       ],
       "purpose": "Use the baked PGMaps leaf mask and matte response, resolve dry banks and rain, and bound upright SISC v2 instances separately by width and height.",
       "removeWhen": "Upstream exposes equivalent material and weather controls and bounds independently scaled upright plants."
+    },
+    {
+      "file": "patches/0005-pgmaps-moving-view.patch",
+      "sha256": "ea5329b12d807b834683a42a488e01cda2bf44f34faf9cb80474aeff52e443d6",
+      "paths": [
+        "harness/src/env.rs",
+        "harness/src/gpu.rs",
+        "harness/src/lib.rs",
+        "harness/src/pack.rs",
+        "harness/src/shaders/present.wgsl",
+        "harness/src/techniques/forest/light.wgsl",
+        "harness/src/techniques/forest/near.rs",
+        "harness/src/techniques/near/temporal.rs",
+        "harness/src/techniques/tf_far.rs",
+        "harness/src/techniques/tf_far_cull.wgsl",
+        "harness/src/techniques/tz_forest.rs"
+      ],
+      "purpose": "Reuse forest and targets while moving, keep live ground masks resident, and defer out-of-range meshes. Expose optional far tile occlusion and travel lighting.",
+      "removeWhen": "The combined upstream renderer supports independent render extents, resident masks, mesh streaming and matching shadow and culling controls."
+    },
+    {
+      "file": "patches/0006-pgmaps-visible-trees.patch",
+      "sha256": "4edb27ae0a6619710bc9625a2f3317a9bd55e7831bb0341d8b13ea6225ba2189",
+      "paths": [
+        "harness/src/lib.rs",
+        "harness/src/techniques/forest/march.wgsl",
+        "harness/src/techniques/forest/near.rs",
+        "harness/src/techniques/mod.rs",
+        "harness/src/techniques/tf_far.rs",
+        "harness/src/techniques/tf_far_cull.wgsl",
+        "harness/src/techniques/tz_forest.rs"
+      ],
+      "purpose": "Use the active pixel angle for far tiles, compact the march draw list and keep fixed GPU resources mounted through live changes.",
+      "removeWhen": "Upstream supports equivalent visible-instance selection and in-place scene updates."
+    },
+    {
+      "file": "patches/0007-pgmaps-driving-detail.patch",
+      "sha256": "13a2a2a34622f23da76211548478fc1c00a25bd38ba364677aec1b8b2b165367",
+      "paths": [
+        "harness/src/techniques/forest/light.wgsl",
+        "harness/src/techniques/forest/live.rs",
+        "harness/src/techniques/forest/march.wgsl",
+        "harness/src/techniques/tz_forest.rs"
+      ],
+      "purpose": "Reuse unchanged shadow cells during tile edits, skip unused canopy work, reduce atlas reads and texture mapped cutblocks.",
+      "removeWhen": "Upstream supplies equivalent streaming, shadow filtering and cut surface detail."
+    },
+    {
+      "file": "patches/0008-pgmaps-middle-distance.patch",
+      "sha256": "0de3caef6d1523c0e24d4c2d7415316652d6aa8c2fa55a83bfcaa7bf94eeda4c",
+      "paths": [
+        "harness/src/techniques/forest/march.wgsl",
+        "harness/src/techniques/tf_far.rs",
+        "harness/src/techniques/tz_forest.rs"
+      ],
+      "purpose": "Batch compacted draws and transfer small moving crowns to the far pass with matching CPU and GPU cutoffs.",
+      "removeWhen": "Upstream supports batched draws and adaptive forest handover on reduced viewports."
+    },
+    {
+      "file": "patches/0009-pgmaps-far-replay.patch",
+      "sha256": "9a62b90be8132edadf6d1feb7158bf94102889369280834b9bacf0bebb26d5e6",
+      "paths": [
+        "harness/src/techniques/tf_far.rs",
+        "harness/src/techniques/tf_far_compute.wgsl",
+        "harness/src/techniques/tf_far_core.wgsl"
+      ],
+      "purpose": "During reduced resolution reuse potential depth winners in the inactive ID buffer to avoid a second distant crown rasterization.",
+      "removeWhen": "The combined upstream forest renderer can reuse exact depth candidates at reduced resolution."
     }
   ],
   "overlay": [
@@ -129,24 +197,24 @@
       "file": "overlay/pgmaps/README.md",
       "target": "pgmaps/README.md",
       "mode": "100644",
-      "sha256": "b0599113fde44b2cf8d3f8a9331f449ef1e0ddc3f233e9f4f4441deca2908391",
-      "blob": "d7ab812d783658bc2fdce842bd46e24da92d701e",
+      "sha256": "5dc655932fb41888a9c58040f39bc8691f67cb7e0caa809a8782d489b764dacb",
+      "blob": "aa38f4be647b8a7b72a0a204d8ea316cc0a4b205",
       "bootstrapSourceUrl": "https://github.com/ahzs645/SmartImposter-WebGPU/blob/19e2a3a70dec8f2d46e327bfc4c68c15e039cb28/pgmaps/README.md"
     },
     {
       "file": "overlay/pgmaps/bake.mjs",
       "target": "pgmaps/bake.mjs",
       "mode": "100644",
-      "sha256": "0521c815945b85b86ae8bc918d82c2396fd8a1131e14a03f9e902ce3d8b4538a",
-      "blob": "f53bcabc2c2d62f29193837bab9ee2b90e1f7de4",
+      "sha256": "4850706a6a2f64d18908a4c0134f2a9a811dd61ecb7813f01c3e4cac54ef42ed",
+      "blob": "3bd124efdd25ad80acc4fe67617915f81a4d3b32",
       "bootstrapSourceUrl": "https://github.com/ahzs645/SmartImposter-WebGPU/blob/19e2a3a70dec8f2d46e327bfc4c68c15e039cb28/pgmaps/bake.mjs"
     },
     {
       "file": "overlay/pgmaps/bake.test.mjs",
       "target": "pgmaps/bake.test.mjs",
       "mode": "100644",
-      "sha256": "8d8370a91edcd2b1514cb1a4e7afa252a30d8821ac8eb2039e06b1c3e51069f6",
-      "blob": "15b1bf105df821cf1d9ed8a81e747456848ff88a"
+      "sha256": "57f5f0b511cbbe9459def7fecae71ac8d5bdc15846ccbce04baa33087544b06d",
+      "blob": "3258cb0ff97728b1022579eae02e198ea2ed19e7"
     },
     {
       "file": "overlay/pgmaps/build.mjs",
@@ -184,24 +252,24 @@
       "file": "overlay/pgmaps/pgmaps-engine.js",
       "target": "pgmaps/pgmaps-engine.js",
       "mode": "100644",
-      "sha256": "c4512b548d065dd115a77eb66ccc8b3e3f449038da4cff2daa148009773d08e1",
-      "blob": "f129538fabdac4f0c9950f3b418a17eaf57df4ee",
+      "sha256": "62d58d3c4a236442f8b358533eadf113667a1d6b9f856b17a2e9ec5b9e65e371",
+      "blob": "e32438af16f42d91268070ad8032ceaeb90b6a5d",
       "bootstrapSourceUrl": "https://github.com/ahzs645/SmartImposter-WebGPU/blob/19e2a3a70dec8f2d46e327bfc4c68c15e039cb28/pgmaps/pgmaps-engine.js"
     },
     {
       "file": "overlay/pgmaps/scene.mjs",
       "target": "pgmaps/scene.mjs",
       "mode": "100644",
-      "sha256": "145d88f834887fa6a1b39ae12641fbcb00d96f17e11da6691905a2862713bf5e",
-      "blob": "bba208d677f35ad1c8429e130423a33021c4f712",
+      "sha256": "67bd2000e1b7cf93fcb568593ca2984fb6ad916db8d58186dd429790e0cdca7f",
+      "blob": "b242f8602c74aef2dddc1f7324ca5b2b049e14b4",
       "bootstrapSourceUrl": "https://github.com/ahzs645/SmartImposter-WebGPU/blob/19e2a3a70dec8f2d46e327bfc4c68c15e039cb28/pgmaps/scene.mjs"
     },
     {
       "file": "overlay/pgmaps/scene.test.mjs",
       "target": "pgmaps/scene.test.mjs",
       "mode": "100644",
-      "sha256": "c103f1311b85df1da40778735787b153ad6bd0a581d92bab754bfa5936bacfcd",
-      "blob": "3cb2e8df4044819a4937baab0e22d30b71227252",
+      "sha256": "37e0e6a3b91d3887a902f0f24015e49eee2256bd8aa676270383ba66db0a2095",
+      "blob": "d4bb2338631a6dad0abb368fb98af72893722988",
       "bootstrapSourceUrl": "https://github.com/ahzs645/SmartImposter-WebGPU/blob/19e2a3a70dec8f2d46e327bfc4c68c15e039cb28/pgmaps/scene.test.mjs"
     },
     {
@@ -233,8 +301,8 @@
     "unchangedOmittedSubtrees": "Validated by pinned Git tree identity; unrelated benchmark/media bytes are not downloaded."
   },
   "composition": {
-    "expectedTree": "e698db527e0cc83e007b832e6b45cf6cf43ff5bd",
-    "inputsSha256": "4d9671f2e3be1eb96b1e31d941175c7720c90b4ebe1e13c1f373376efd1d7bb3",
+    "expectedTree": "1711c52cb392e6af2c9c5bd465aaa3c933901c99",
+    "inputsSha256": "e5ead3236f0041b426629f21f6e3f71f9e448d235bc1a7452d3c7028db6c1340",
     "commitIdentity": {
       "name": "Integration Builder",
       "email": "noreply@local.invalid",
