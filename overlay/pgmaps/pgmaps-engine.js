@@ -2,7 +2,7 @@ import init, { Harness, take_errors, unbrotli } from './pkg/si_web_harness.js'
 import { applyTileUpdates, encodeInstanceUpdate, encodeForest, lightFor, prepareScene } from './scene.mjs'
 
 const ENGINE = 'smartimposter'
-const CAPABILITIES = ['packed-arrays', 'packed-arrays-v2', 'stand-components-v1', 'stand-fields-v1',
+const CAPABILITIES = ['forest-light-v1', 'packed-arrays', 'packed-arrays-v2', 'stand-components-v1', 'stand-fields-v1',
   'live-tree-tiles-v1', 'tree-tile-route-v1', 'viewing-gap-v1', 'render-options-v1', 'bc-species-v1']
 const TECHNIQUE = 'forest'
 const MAX_PIXELS = 1_300_000
@@ -192,6 +192,8 @@ async function draw(now) {
     if (appliedEnvironment !== environment || newScene) {
       harness.set_light(lighting.sun.drawnAzimuth, lighting.sun.drawnElevation, lighting.intensity, lighting.exposure, 1)
       harness.set_weather(lighting.cloud, lighting.snow, lighting.extinction, lighting.wind, lighting.viaLook, lighting.wetGround)
+      const { canopyEV, groundEV, floor } = lighting.forestLight
+      harness.set_forest_light(canopyEV, groundEV, !!floor, floor?.litter ?? 0, floor?.moss ?? 0, floor?.cut ?? 0)
       appliedEnvironment = environment
     }
     // A drive starts with meshes. During descent from a static aerial
@@ -256,7 +258,7 @@ async function draw(now) {
         far: stats['far items drawn (64 records each)'], farRecords: stats['far records'],
         moving: inMotion, nearLoaded: !globalThis.siDeferNear, samples,
         gpuMs, frameMs: frameTime / frames,
-        sun: lighting.sun, version: asset.version,
+        sun: lighting.sun, forestLight: lighting.forestLight, version: asset.version,
       })
       frames = frameTime = 0
       lastStatsAt = now

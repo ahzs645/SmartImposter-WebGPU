@@ -473,3 +473,13 @@ test('retains canopy closure and adds smaller regional clumps under the same bud
   assert(dry.understory.some(p => p.variant.id === 'dryGrass' && p.height < 0.4))
   assert(dry.understory.every(p => !p.variant.id.endsWith('Fern')))
 })
+
+test('forest gains and ground colours are bounded, independent of the sun and reset together', () => {
+  const floor = { litter: 0, moss: 0x365133, cut: 0x806042 }
+  const base = lightFor()
+  const tuned = lightFor({ forestLight: { canopyEV: 4, groundEV: -1, floor } })
+  assert.deepEqual(tuned.forestLight, { canopyEV: 2, groundEV: -1, floor })
+  assert.deepEqual(tuned.sun, base.sun)
+  assert.deepEqual(lightFor({ forestLight: { canopyEV: NaN, floor: { ...floor, moss: -1 } } }).forestLight,
+    { canopyEV: 0, groundEV: 0, floor: null })
+})

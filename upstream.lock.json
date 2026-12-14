@@ -174,6 +174,19 @@
       ],
       "purpose": "During reduced resolution reuse potential depth winners in the inactive ID buffer to avoid a second distant crown rasterization.",
       "removeWhen": "The combined upstream forest renderer can reuse exact depth candidates at reduced resolution."
+    },
+    {
+      "file": "patches/0010-forest-materials.patch",
+      "purpose": "Apply PGMaps forest albedos and independent plant and terrain gains before haze in the forest renderer.",
+      "removeWhen": "Upstream supports independent surface gains and ground palette uniforms.",
+      "sha256": "cdc0f077e3994c28a8e86fad8c261f20fb6981f248e5e9aa940f53b3096f5a50",
+      "paths": [
+        "harness/src/gpu.rs",
+        "harness/src/lib.rs",
+        "harness/src/shaders/common.wgsl",
+        "harness/src/techniques/forest/light.wgsl",
+        "harness/src/techniques/tf_far_core.wgsl"
+      ]
     }
   ],
   "overlay": [
@@ -252,24 +265,24 @@
       "file": "overlay/pgmaps/pgmaps-engine.js",
       "target": "pgmaps/pgmaps-engine.js",
       "mode": "100644",
-      "sha256": "62d58d3c4a236442f8b358533eadf113667a1d6b9f856b17a2e9ec5b9e65e371",
-      "blob": "e32438af16f42d91268070ad8032ceaeb90b6a5d",
+      "sha256": "046bd50438a74ad8d33c36ce317700979ea69672b67b1b2b2735172101d252cd",
+      "blob": "c376c1e21a55ba23ef8e7f95177aa845157e4a72",
       "bootstrapSourceUrl": "https://github.com/ahzs645/SmartImposter-WebGPU/blob/19e2a3a70dec8f2d46e327bfc4c68c15e039cb28/pgmaps/pgmaps-engine.js"
     },
     {
       "file": "overlay/pgmaps/scene.mjs",
       "target": "pgmaps/scene.mjs",
       "mode": "100644",
-      "sha256": "67bd2000e1b7cf93fcb568593ca2984fb6ad916db8d58186dd429790e0cdca7f",
-      "blob": "b242f8602c74aef2dddc1f7324ca5b2b049e14b4",
+      "sha256": "1d69e9d27b28a51e34ed87983059b3c908362afdeddadec7b364bbf712141ff9",
+      "blob": "8f760f9dd355cf2518a81b9010f951ab6790f4ab",
       "bootstrapSourceUrl": "https://github.com/ahzs645/SmartImposter-WebGPU/blob/19e2a3a70dec8f2d46e327bfc4c68c15e039cb28/pgmaps/scene.mjs"
     },
     {
       "file": "overlay/pgmaps/scene.test.mjs",
       "target": "pgmaps/scene.test.mjs",
       "mode": "100644",
-      "sha256": "37e0e6a3b91d3887a902f0f24015e49eee2256bd8aa676270383ba66db0a2095",
-      "blob": "d4bb2338631a6dad0abb368fb98af72893722988",
+      "sha256": "9f73d59d8902bfeb039d6df44090a3031426f28e6212814da76338db42ca105e",
+      "blob": "bbabd44d77b13f2423859cfb9f62192896628d5c",
       "bootstrapSourceUrl": "https://github.com/ahzs645/SmartImposter-WebGPU/blob/19e2a3a70dec8f2d46e327bfc4c68c15e039cb28/pgmaps/scene.test.mjs"
     },
     {
@@ -301,8 +314,8 @@
     "unchangedOmittedSubtrees": "Validated by pinned Git tree identity; unrelated benchmark/media bytes are not downloaded."
   },
   "composition": {
-    "expectedTree": "1711c52cb392e6af2c9c5bd465aaa3c933901c99",
-    "inputsSha256": "e5ead3236f0041b426629f21f6e3f71f9e448d235bc1a7452d3c7028db6c1340",
+    "expectedTree": "a9b0d7bc3066f701154efa4df2948fb86849fdc5",
+    "inputsSha256": "a5a5847619c36a258551fa0c5c87b02bd7d566498945053dea8f055ab188315f",
     "commitIdentity": {
       "name": "Integration Builder",
       "email": "noreply@local.invalid",

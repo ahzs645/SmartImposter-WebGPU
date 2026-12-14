@@ -71,6 +71,15 @@ const ADAPT_POWER = 0.6
 const ADAPT_MAX = 2.2
 
 export function lightFor(env = {}) {
+  const light = env.forestLight
+  const stops = v => finite(v) ? clamp(v, -2, 2) : 0
+  const colour = n => Number.isInteger(n) && n >= 0 && n <= 0xffffff
+  const floor = light?.floor
+  const forestLight = {
+    canopyEV: stops(light?.canopyEV), groundEV: stops(light?.groundEV),
+    floor: floor && [floor.litter, floor.moss, floor.cut].every(colour)
+      ? { litter: floor.litter, moss: floor.moss, cut: floor.cut } : null,
+  }
   const asked = env.sunPosition ?? { azimuthDegrees: 155, elevationDegrees: 35 }
   const drawnElevation = env.sun === 'daylight' ? Math.max(6, asked.elevationDegrees) : asked.elevationDegrees
   const cloud = env.cloudCover ?? 0.25
@@ -81,7 +90,7 @@ export function lightFor(env = {}) {
   const exposure = lerp(NIGHT_EXPOSURE, BASE_EXPOSURE * fall, daylight) * 2 ** (env.exposureStops ?? 0)
   const sun = { elevation: asked.elevationDegrees, azimuth: asked.azimuthDegrees, drawnElevation, drawnAzimuth: asked.azimuthDegrees, exposure }
   return {
-    sun, intensity, exposure, cloud, snow: env.ground === 'snow' ? 1 : 0,
+    sun, intensity, exposure, cloud, forestLight, snow: env.ground === 'snow' ? 1 : 0,
     extinction: visibility >= 1000 ? 0 : 3.912 / (Math.max(0.1, visibility) * 1000),
     // Standalone scenes without a look retain their weather. PGMaps sends an explicit
     // VIA convention (a still surface) or Photo match (wind over water).

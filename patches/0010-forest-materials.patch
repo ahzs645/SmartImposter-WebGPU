@@ -1,0 +1,135 @@
+diff --git a/harness/src/gpu.rs b/harness/src/gpu.rs
+--- a/harness/src/gpu.rs
++++ b/harness/src/gpu.rs
+@@ -188,6 +188,7 @@
+     pub viewing_gap: [f32; 4],
+     pub weather: [f32; 4],
++    pub forest: [[f32; 4]; 3],
+     pub style: [u32; 4],
+ }
+ 
+ impl FrameUniform {
+@@ -208,6 +209,7 @@
+             viewing_gap: [0.0; 4],
+             weather: [0.0; 4],
+             style: [0; 4],
++            forest: [[0., 0., 0., 1.], [0., 0., 0., 1.], [0.; 4]],
+         }
+     }
+ }
+diff --git a/harness/src/lib.rs b/harness/src/lib.rs
+--- a/harness/src/lib.rs
++++ b/harness/src/lib.rs
+@@ -70,6 +70,7 @@
+     debug: u32,
+     viewing_gap: [f32; 4],
+     scene_weather: [f32; 4],
++    forest: [[f32; 4]; 3],
+     via_look: bool,
+     wet_ground: bool,
+ }
+@@ -197,6 +198,7 @@
+             debug: 0,
+             viewing_gap: [0.0; 4],
+             scene_weather: [0.0; 4],
++            forest: [[0., 0., 0., 1.], [0., 0., 0., 1.], [0.; 4]],
+             via_look: false,
+             wet_ground: false,
+         })
+@@ -244,6 +246,17 @@
+             self.still = 0;
+             self.last = None;
+         }
++    }
++
++    /// Linear albedos with separate gains applied before atmospheric scattering.
++    pub fn set_forest_light(&mut self, canopy: f32, ground: f32, enabled: bool, litter: u32, moss: u32, cut: u32) {
++        fn colour(rgb: u32, w: f32) -> [f32; 4] {
++            let linear = |n: u32| ((n & 255) as f32 / 255.).powf(2.2);
++            [linear(rgb >> 16), linear(rgb >> 8), linear(rgb), w]
++        }
++        self.forest = [colour(litter, canopy.exp2()), colour(moss, ground.exp2()), colour(cut, u32::from(enabled) as f32)];
++        self.still = 0;
++        self.last = None;
+     }
+ 
+     /// The PGMaps weather values are sent independently of terrain and trees.
+@@ -418,6 +431,7 @@
+         let mut uniform = FrameUniform::new(&info, &self.ctx.light, w, h, scene.forest_radius, terrain.half, scene.plant_count() as u32, self.debug);
+         uniform.viewing_gap = self.viewing_gap;
+         uniform.weather = self.scene_weather;
++        uniform.forest = self.forest;
+         uniform.style[1] = u32::from(self.via_look);
+         uniform.style[2] = u32::from(self.wet_ground);
+         uniform.style[0] = u32::from(scene.has_widths());
+diff --git a/harness/src/shaders/common.wgsl b/harness/src/shaders/common.wgsl
+--- a/harness/src/shaders/common.wgsl
++++ b/harness/src/shaders/common.wgsl
+@@ -21,6 +21,9 @@
+     counters: vec4u,     // frame number, frames still, scene plants, debug view
+     viewing_gap: vec4f,  // x/z direction, half angle (radians), length (metres)
+     weather: vec4f,      // cloud share, snow on the ground, extinction per metre, wind m/s
++    litter: vec4f,     // w = canopy gain
++    moss: vec4f,       // w = ground gain
++    cut: vec4f,        // w = palette enabled
+     style: vec4u,       // x: PGMaps scene, y: VIA convention, z: rain on bare ground
+ }
+ 
+@@ -290,5 +293,5 @@
+     if (frame.counters.w != 0u) {
+         return debug_view(frame, n, albedo, ao, sh, albedo / PI * E * max(ndl, 0.0) * sh + albedo * amb * ao);
+     }
+-    return apply_haze(frame, foliage_light(frame, direct + albedo * amb * ao, leafiness, t), d, t);
+-}
++    return apply_haze(frame, foliage_light(frame, direct + albedo * amb * ao, leafiness, t) * frame.litter.w, d, t);
++}
+diff --git a/harness/src/techniques/forest/light.wgsl b/harness/src/techniques/forest/light.wgsl
+--- a/harness/src/techniques/forest/light.wgsl
++++ b/harness/src/techniques/forest/light.wgsl
+@@ -159,6 +159,14 @@
+         case 7u: { soil = mix(vec3f(0.062, 0.048, 0.035), grass * 0.92, smoothstep(0.05, 0.6, age)); }
+         case 8u: { soil = vec3f(0.30, 0.265, 0.21); } // road
+         default: {}
++    }
++    // Preserve material classification, growth, fine texture, wetness and snow.
++    if (frame.cut.w > 0.0) {
++        if (category == 0u) {
++            soil = mix(frame.litter.rgb, frame.moss.rgb, smoothstep(0.24, 0.82, patches + cover * 0.16));
++        } else if (category == 6u) {
++            soil = mix(frame.cut.rgb, frame.moss.rgb, smoothstep(0.0, 0.7, age));
++        }
+     }
+     let texture = 0.8 + 0.26 * vnoise(world.xz * 0.55) + 0.1 * vnoise(world.xz * 4.7) + 0.06 * vnoise(world.xz * 13.0);
+     // Fine litter fades to its mean before sub-pixel detail shimmers.
+@@ -316,6 +324,10 @@
+             let canopy = mix(vec3f(0.037, 0.064, 0.019) * texture, vec3f(0.29, 0.37, 0.31), 0.43 * frame.weather.y);
+             crown_col = canopy * (sky_up + E / PI * (0.23 + 0.77 * max(ndl, 0.0)));
+         }
++        if (frame.counters.w == 0u) {
++            col *= frame.moss.w;
++            crown_col *= frame.litter.w;
++        }
+         var alpha = 1.0;
+         if (water > 0.02) {
+             let up = vec3f(0.0, 1.0, 0.0);
+@@ -441,7 +453,7 @@
+             out.colour = vec4f(debug_view(frame, n, albedo, ao, sh, albedo / PI * E * max(ndl, 0.0) * sh + albedo * amb * ao), 1.0);
+         } else {
+             let lit = foliage_light(frame, direct + albedo * amb * ao, select(0.0, 1.0, leaf), t);
+-            out.colour = vec4f(apply_haze(frame, lit, d, t), 1.0);
++            out.colour = vec4f(apply_haze(frame, lit * frame.litter.w, d, t), 1.0);
+         }
+     } else {
+         // ---- an impostor texel (common.wgsl shade_plant, the desktop's)
+diff --git a/harness/src/techniques/tf_far_core.wgsl b/harness/src/techniques/tf_far_core.wgsl
+--- a/harness/src/techniques/tf_far_core.wgsl
++++ b/harness/src/techniques/tf_far_core.wgsl
+@@ -515,7 +515,7 @@
+         let mean_tint = vec3f(1.005, 1.015, 0.635) * 0.95;
+         tint = mix(mean_tint, tint, mix(1.0, sqrt(v.u), far.thin.w));
+     }
+-    return apply_haze(frame, a.rgb + tint * b.rgb, v.rel / v.dist, v.dist);
++    return apply_haze(frame, (a.rgb + tint * b.rgb) * frame.litter.w, v.rel / v.dist, v.dist);
+ }
+ 
+ fn colour_of(t: Tree, v: TreeView, hit: Hit) -> vec3f {

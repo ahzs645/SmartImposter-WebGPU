@@ -102,3 +102,7 @@ SmartImposter remains a live road-view renderer. This project does not advertise
 ## Licenses
 
 See `LICENSE`, `THIRD_PARTY_NOTICES.md` and `source-provenance.json`. PGMaps supplies its own procedural model input and stages its license beside the worker. The source composer does not download demonstration model packs or unrelated benchmark media.
+
+### Forest materials
+
+The worker advertises `forest-light-v1`. The optional `pgmaps-environment.forestLight` object carries `canopyEV` for plant geometry, `groundEV` for terrain (both −2 to +2 stops) and an optional `floor` with `litter`, `moss` and `cut` packed as 24-bit RGB integers. Missing values reset to zero gain in stops and the renderer’s usual ground. The forest pass adjusts linear light before haze. Wetness, snow and ground classification stay active. Worker statistics echo the applied settings.
