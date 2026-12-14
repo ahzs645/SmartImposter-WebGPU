@@ -248,7 +248,7 @@ async function draw(now) {
     frameShape = shape
     if (newScene) send('pgmaps-engine-ready', { generation: scene.scene.liveTreeTiles?.generation, version: asset.version })
     for (const batch of batches) send('pgmaps-tree-tiles-applied', { generation: batch.generation, error: batchError })
-    if (newScene || batches.length || now - lastStatsAt >= 850) {
+    if (newScene || batches.length || samples === SETTLE_SAMPLES || now - lastStatsAt >= 850) {
       const stats = JSON.parse(harness.stats())
       send('pgmaps-engine-stats', {
         drawn: stats['instances marched'], total: bufferedForest.count, detailed: bufferedForest.detailed,
@@ -256,7 +256,7 @@ async function draw(now) {
         residentUpdates: stats['resident forest updates'],
         treeTiles: { count: tiles.size }, meshes: stats['mesh plants'], march: stats['instances marched'],
         far: stats['far items drawn (64 records each)'], farRecords: stats['far records'],
-        moving: inMotion, nearLoaded: !globalThis.siDeferNear, samples,
+        visibilityKm: (environment ?? scene.scene.environment)?.visibilityKm, moving: inMotion, nearLoaded: !globalThis.siDeferNear, samples,
         gpuMs, frameMs: frameTime / frames,
         sun: lighting.sun, forestLight: lighting.forestLight, version: asset.version,
       })

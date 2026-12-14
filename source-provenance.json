@@ -26,8 +26,8 @@
     }
   ],
   "composition": {
-    "expectedTree": "a9b0d7bc3066f701154efa4df2948fb86849fdc5",
-    "inputsSha256": "a5a5847619c36a258551fa0c5c87b02bd7d566498945053dea8f055ab188315f",
+    "expectedTree": "d996d650439cb5c0ee20311752880059c40da9b6",
+    "inputsSha256": "93eca529140927e3657dd7fdf3ca3338575ff9bb1d379397cfac4a25bce33852",
     "commitIdentity": {
       "name": "Integration Builder",
       "email": "noreply@local.invalid",
@@ -275,8 +275,8 @@
       "file": "overlay/pgmaps/pgmaps-engine.js",
       "target": "pgmaps/pgmaps-engine.js",
       "mode": "100644",
-      "sha256": "046bd50438a74ad8d33c36ce317700979ea69672b67b1b2b2735172101d252cd",
-      "blob": "c376c1e21a55ba23ef8e7f95177aa845157e4a72",
+      "sha256": "c209bd2b3679012ece7152781afda00973efa93d066f0d231faf601d6e888df0",
+      "blob": "8d3e8f9e369eed34d5f557f570424a0cd0b2c442",
       "bootstrapSourceUrl": "https://github.com/ahzs645/SmartImposter-WebGPU/blob/19e2a3a70dec8f2d46e327bfc4c68c15e039cb28/pgmaps/pgmaps-engine.js"
     },
     {

@@ -106,3 +106,10 @@ See `LICENSE`, `THIRD_PARTY_NOTICES.md` and `source-provenance.json`. PGMaps sup
 ### Forest materials
 
 The worker advertises `forest-light-v1`. The optional `pgmaps-environment.forestLight` object carries `canopyEV` for plant geometry, `groundEV` for terrain (both −2 to +2 stops) and an optional `floor` with `litter`, `moss` and `cut` packed as 24-bit RGB integers. Missing values reset to zero gain in stops and the renderer’s usual ground. The forest pass adjusts linear light before haze. Wetness, snow and ground classification stay active. Worker statistics echo the applied settings.
+
+### Forest materials
+
+The worker advertises `forest-light-v1`. Send `forestLight` on the environment message to set
+`canopyEV` and `groundEV` (−2 to +2 stops) before atmospheric haze. An optional `floor` object carries
+`litter`, `moss` and `cut` as 24-bit sRGB integers. Zero stops and a null floor restore defaults.
+Stats echo the effective settings and always report the final stationary sample (16) for comparisons.
