@@ -1,7 +1,7 @@
 import init, { Harness, take_errors, unbrotli } from './pkg/si_web_harness.js'
 import { applyTileUpdates, encodeInstanceUpdate, encodeForest, lightFor, prepareScene } from './scene.mjs'
 import { FrameQueue, LIVE_IDLE_MS, MarkQueue, ShapeQueue, frameLamps, framePoints, frameLens, groomedSnowTexture, liveLight, meterBoost,
-  partTransforms, readMeshes, readShape, rendererWork, shapeChange, skyStars } from './live.mjs'
+  partTransforms, readMeshes, readShape, rendererWork, shapeChange, skyStars, sceneVariants, loadPackFiles, groomedSnowScene } from './live.mjs'
 
 const ENGINE = 'smartimposter'
 const CAPABILITIES = ['forest-light-v1', 'packed-arrays', 'packed-arrays-v2', 'stand-components-v1', 'stand-fields-v1',
@@ -58,9 +58,9 @@ function move() {
     changed()
   }, IDLE_MS)
 }
-let loadNear, nearPromise, readyFiles, clearance
+let nearPromise, nearReady = false, clearance
 function needsNear(lens) {
-  if (!globalThis.siDeferNear || readyFiles) return false
+  if (!globalThis.siDeferNear || nearReady) return false
   if (requestedScene.liveTreeTiles || options.get('eager') === '1' || (options.has('fo') && options.get('fo') !== 'hand:4')) return true
   const [x, n, y] = lens.position
   if (clearance && Math.hypot(x - clearance.x, n - clearance.n, y - clearance.y) < clearance.free) return false
@@ -99,26 +99,33 @@ async function loadAssets(harness) {
   }
   harness.load_plants(await load('plants.bin'), TECHNIQUE)
   const flatMaterial = Uint8Array.of(83, 73, 84, 88, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
-  globalThis.siFiles = new Map()
+  const files = globalThis.siFiles = new Map()
   globalThis.siDeferNear = true
-  async function variants(read) {
-    // Limit concurrent decompression to two variants.
-    for (let group = 0; group < asset.variants.length; group += 2) {
-      await Promise.all(asset.variants.slice(group, group + 2).map((v, i) =>
-        read(v, group + i, String(group + i).padStart(2, '0'))))
+  const loaded = new Set()
+  const tag = i => String(i).padStart(2, '0')
+  async function prepare(indices, atlases, meshes) {
+    const names = new Map()
+    if (meshes && asset.files['spray.bin']) names.set('spray.bin', null)
+    for (const i of indices) {
+      if (atlases) names.set('atlas_' + tag(i) + '.bin', i)
+      if (meshes) names.set('near_' + tag(i) + '.bin', i)
     }
+    const missing = [...names.keys()].filter(name => !loaded.has(name))
+    if (!missing.length) return
+    const progress = (done, total) => trace('model files', { done, total })
+    progress(0, missing.length)
+    await loadPackFiles(missing, async name => {
+      const bytes = await load(name)
+      const index = names.get(name)
+      if (name.startsWith('atlas_')) harness.load_atlas(index, bytes)
+      else {
+        files.set('packs/pgmaps/' + name, bytes)
+        if (name.startsWith('near_')) files.set('packs/pgmaps/tex_' + asset.variants[index].id + '.bin', flatMaterial)
+      }
+      loaded.add(name)
+    }, progress)
   }
-  loadNear = async () => {
-    const files = new Map()
-    if (asset.files['spray.bin']) files.set('packs/pgmaps/spray.bin', await load('spray.bin'))
-    await variants(async (v, i, tag) => {
-      files.set('packs/pgmaps/near_' + tag + '.bin', await load('near_' + tag + '.bin'))
-      files.set('packs/pgmaps/tex_' + v.id + '.bin', flatMaterial)
-    })
-    return files
-  }
-  await variants(async (v, i, tag) => harness.load_atlas(i, await load('atlas_' + tag + '.bin')))
-  return asset
+  return { ...asset, prepare }
 }
 
 let canvas, viewport, harness, assetPromise
@@ -174,18 +181,31 @@ async function draw(now) {
   try {
     assetPromise ??= loadAssets(harness)
     asset = await assetPromise
+    // Nothing from the old scene is cleared while its replacement downloads.
+    // Accept the newest camera, meshes and marks only after that wait.
+    const newScene = scene?.scene !== requestedScene
+    if (newScene) {
+      const request = requestedScene
+      trace('prepare scene', { generation: request.liveTreeTiles?.generation })
+      const prepared = prepareScene(request, asset.variants)
+      const indices = sceneVariants(prepared, asset.variants)
+      const complete = !globalThis.siDeferNear || groomedSnowScene(request)
+      if (nearPromise) await nearPromise
+      if (request !== requestedScene) return
+      await asset.prepare(indices, true, complete)
+      if (request !== requestedScene) return
+      if (complete) globalThis.siDeferNear = false
+      scene = prepared
+    }
     const serial = revision
     const liveFrame = frames.take()
     const lens = liveFrame ? frameLens(liveFrame) : camera
     const shape = shapeOf(lens)
-    const newScene = scene?.scene !== requestedScene
     const change = shapeChange(frameShape, shape, !!liveFrame && !newScene)
     const resize = change === 'size'
     if (resize || newScene) harness.set_motion(false)
     if (newScene) {
       clearance = null
-      trace('prepare scene', { generation: requestedScene.liveTreeTiles?.generation })
-      scene = prepareScene(requestedScene, asset.variants)
       tiles = new Map()
       bufferedForest = encodeForest(scene)
       harness.load_terrain(scene.terrain.bytes)
@@ -287,22 +307,24 @@ async function draw(now) {
     // A drive starts with meshes. During descent from a static aerial
     // scene, keep drawing impostors until the complete set is ready.
     if (needsNear(lens)) {
+      // Only standard scenes defer the full mesh set until the camera is near.
+      const loadNear = () => asset.prepare(asset.variants.map((_, i) => i), false, true)
       if (newScene) {
         nearPromise ??= loadNear()
-        readyFiles = await nearPromise
+        await nearPromise
+        nearReady = true
       } else if (!nearPromise) {
         nearPromise = loadNear()
-        nearPromise.then(files => {
-          readyFiles = files
+        nearPromise.then(() => {
+          nearReady = true
           changed()
         }).catch(reportError)
       }
     }
-    const refresh = !!readyFiles
+    const refresh = nearReady
     if (refresh) {
-      globalThis.siFiles = readyFiles
       globalThis.siDeferNear = false
-      readyFiles = null
+      nearReady = false
       harness.set_motion(false)
     }
     if (newScene) globalThis.siLiveTiles = !!scene.scene.liveTreeTiles
@@ -391,6 +413,7 @@ async function draw(now) {
     }
   } finally {
     rendering = false
+    if (scene?.scene !== requestedScene && !failed) schedule()
   }
   schedule()
 }

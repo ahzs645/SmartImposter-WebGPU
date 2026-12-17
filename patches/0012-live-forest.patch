@@ -1,0 +1,96 @@
+diff --git a/harness/src/techniques/forest/light.wgsl b/harness/src/techniques/forest/light.wgsl
+index 952d0a1..89cdc02 100644
+--- a/harness/src/techniques/forest/light.wgsl
++++ b/harness/src/techniques/forest/light.wgsl
+@@ -510,6 +510,9 @@ fn fs(@builtin(position) fc: vec4f) -> Lit {
+         out.colour = vec4f(shade_plant(frame, tx, look, sun, d, t), 1.0);
+         if (LIVE_LIGHT && lamps.count.x > 0u && frame.counters.w == 0u) { out.colour += vec4f(lamps_on_plant(world, tx, look, d, t), 0.0); }
+     }
++    // Only plant hits in a driven view carry the coverage tag. Water has negative
++    // alpha and moving parts use 2. No change to an ordinary forest capture.
++    if (LIVE_LIGHT && fu.thin.w > 0.5 && frame.counters.w == 0u) { out.colour.a = 0.5; }
+     // debug view 1: what the pixel is (the desktop's LOD view's colours) ; 21: which band drew it
+     if (frame.counters.w == 1u) { out.colour = vec4f(select(vec3f(0.95, 0.22, 0.20), vec3f(0.20, 0.85, 0.25), kind == KIND_MESH), 1.0); }
+     if (frame.counters.w == 21u) { out.colour = vec4f(select(select(vec3f(0.1, 0.3, 1.0), vec3f(1.0, 0.8, 0.1), band == BAND_MARCH), vec3f(0.95, 0.2, 0.2), band == BAND_MESH), 1.0); }
+diff --git a/harness/src/techniques/forest/march.wgsl b/harness/src/techniques/forest/march.wgsl
+index 36b242f..ab1970f 100644
+--- a/harness/src/techniques/forest/march.wgsl
++++ b/harness/src/techniques/forest/march.wgsl
+@@ -338,6 +338,9 @@ fn fs(v: VsOut) -> MarchOut {
+     m.march_lod = floor(m.lod + 0.5);
+     m.thr = mix(0.03, 0.97, rnd01(hash2(px) ^ pcg(frame.counters.x * 7919u + plant * 104729u)));
+
++    // A live camera cannot average dozens of samples. Trim the very sparse
++    // fringe of an atlas texel without turning its branches into a hard cutout.
++    if (LIVE_LIGHT && fu.thin.w > 0.5) { m.thr = mix(0.5, m.thr, 0.72); }
+     let cell = pick_frame(m.n, -normalize(d), xi);
+     let h = march_frame(info, m, cell, o, d, t0, t1);
+     if (!h.hit) { discard; }
+diff --git a/harness/src/techniques/forest/near.rs b/harness/src/techniques/forest/near.rs
+index 37b6226..329b695 100644
+--- a/harness/src/techniques/forest/near.rs
++++ b/harness/src/techniques/forest/near.rs
+@@ -12,7 +12,7 @@ use crate::pack::variant_of;
+ use crate::techniques::World;
+ use bytemuck::{Pod, Zeroable};
+ use glam::{Mat3, Vec3};
+-use wasm_bindgen::JsValue;
++use wasm_bindgen::{JsCast, JsValue};
+
+ const MAX_TREES: usize = 8192;
+
+@@ -251,8 +251,12 @@ impl Meshes {
+         // PGMaps' procedural pack always uses brightness 1 and translucency 0.33.
+         let deferred = js_sys::Reflect::get(&js_sys::global(), &JsValue::from_str("siDeferNear"))
+             .ok().and_then(|v| v.as_bool()).unwrap_or(false);
++        // An unstreamed scene can prepare just the variants it contains. Keep the
++        // pack indices intact, including when the next window adds a species.
++        let prepared = js_sys::Reflect::get(&js_sys::global(), &JsValue::from_str("siFiles"))
++            .ok().and_then(|files| files.dyn_into::<js_sys::Map>().ok());
+         for (vi, v) in world.variants.iter().enumerate() {
+-            if deferred {
++            if deferred || prepared.as_ref().is_some_and(|files| !files.has(&JsValue::from_str(&format!("{base}near_{vi:02}.bin")))) {
+                 meshes.push(None);
+                 species.push((1.0, 0.33));
+                 continue;
+diff --git a/harness/src/techniques/near/temporal.wgsl b/harness/src/techniques/near/temporal.wgsl
+index dde7f98..acce5d7 100644
+--- a/harness/src/techniques/near/temporal.wgsl
++++ b/harness/src/techniques/near/temporal.wgsl
+@@ -222,11 +222,14 @@ fn fs(@builtin(position) pos: vec4f) -> Out {
+         valid = matched;
+     }
+
++    var plant_samples = 0u;
+     var m1 = vec3f(0.0);
+     var m2 = vec3f(0.0);
+     for (var dy = -1; dy <= 1; dy++) {
+         for (var dx = -1; dx <= 1; dx++) {
+-            let c = to_y(tm(textureLoad(cur_tex, clamp(p + vec2i(dx, dy), vec2i(0), size - 1), 0).rgb));
++            let sample = textureLoad(cur_tex, clamp(p + vec2i(dx, dy), vec2i(0), size - 1), 0);
++            plant_samples += select(0u, 1u, sample.a == 0.5);
++            let c = to_y(tm(sample.rgb));
+             m1 += c;
+             m2 += c * c;
+         }
+@@ -234,11 +237,18 @@ fn fs(@builtin(position) pos: vec4f) -> Out {
+     let mean = m1 / 9.0;
+     let sigma = sqrt(max(m2 / 9.0 - mean * mean, vec3f(0.0)));
+     let cur_y = to_y(tm(cur));
+-    var out_y = cur_y;
++    // At a porous crown edge the depth switches between leaf and sky. A
++    // rejected history used to leave one full-strength random sample here.
++    // Estimate coverage from the same nine taps, particularly on a miss.
++    // Do not spread history into newly revealed pixels or filter the rider.
++    let fringe = plant_samples > 0u && plant_samples < 9u && !carried && surface.a >= 0.0;
++    let weight = select(0.0, select(0.8, 0.35, valid), fringe);
++    let current = mix(cur_y, mean, weight);
++    var out_y = current;
+     if (valid) {
+         var hist_y = to_y(history_catmull_rom(ppos));
+         if (u.params.w > 0.0) { hist_y = clip_to_box(mean - u.params.w * sigma, mean + u.params.w * sigma, hist_y); }
+-        out_y = mix(hist_y, cur_y, u.params.z);
++        out_y = mix(hist_y, current, u.params.z);
+     }
+     let d = itm(max(from_y(out_y), vec3f(0.0)));
+     return Out(vec4f(d, 1.0), vec4f(d, t), vec4f(cur, 1.0));

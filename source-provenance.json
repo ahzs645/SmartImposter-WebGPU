@@ -26,8 +26,8 @@
     }
   ],
   "composition": {
-    "expectedTree": "a00b1673b84528ffb845280568e8839ae9a05824",
-    "inputsSha256": "70bdaabed1aaaf142fcc529fc0eaac3018fc715259a69e42aefdd1109f664c26",
+    "expectedTree": "878dc3c73ecd9feab3b20c17ef49f85bc1d8af7d",
+    "inputsSha256": "019bd2691a7968d14f34319727a584223a71d4e6ba65f792427e5fe3e399a147",
     "commitIdentity": {
       "name": "Integration Builder",
       "email": "noreply@local.invalid",
@@ -224,6 +224,18 @@
         "harness/src/techniques/near/temporal.wgsl",
         "harness/src/techniques/tz_forest.rs"
       ]
+    },
+    {
+      "file": "patches/0012-live-forest.patch",
+      "purpose": "Allow partial near model packs and resolve noisy plant coverage at live silhouettes.",
+      "removeWhen": "The forest pass supports sparse mesh packs and stable moving foliage edges upstream.",
+      "sha256": "50a7c63d83e268b7a7e07da67034f301e01fb40c4a072a377a38ec5e9ab1ecfd",
+      "paths": [
+        "harness/src/techniques/forest/light.wgsl",
+        "harness/src/techniques/forest/march.wgsl",
+        "harness/src/techniques/forest/near.rs",
+        "harness/src/techniques/near/temporal.wgsl"
+      ]
     }
   ],
   "overlay": [
@@ -302,22 +314,22 @@
       "file": "overlay/pgmaps/live.mjs",
       "target": "pgmaps/live.mjs",
       "mode": "100644",
-      "sha256": "e9cbed1306722574e69909a29d6a03bdeabba4d6643174dbd7b9148c6c125334",
-      "blob": "31c982e21b64d56867a6b9e782dc53636544febb"
+      "sha256": "ef35ddac4b1901d64820305191cc12eaae72a2b51dc8c264dabf3afb3d2fc505",
+      "blob": "e193dde3717c6cf942f23350b7f1aec744a7ebd4"
     },
     {
       "file": "overlay/pgmaps/live.test.mjs",
       "target": "pgmaps/live.test.mjs",
       "mode": "100644",
-      "sha256": "bd581ec60123c44e2675835efe5c7f80b584da07a74f1c6588b1930bff9f989d",
-      "blob": "d38e53b0f799437872b50ed6fe7afdc30b7218b0"
+      "sha256": "05c14a636500304e3c042ad5795320e4e254f3230b0603257fec2cacf8b01c64",
+      "blob": "7c9c3e231d524da1d0cd1c5855ae67cbfce78be8"
     },
     {
       "file": "overlay/pgmaps/pgmaps-engine.js",
       "target": "pgmaps/pgmaps-engine.js",
       "mode": "100644",
-      "sha256": "9bbc8adb10c5435b1416ec0b56aa97734825fc0b676b73cac7e4ac792e9ea609",
-      "blob": "a808e628312360869d69c3a77f058fba32817408",
+      "sha256": "fd8d203e39fdd725710b8fb0494d2d37849fef7ce8af1130cd7913fa29a2a064",
+      "blob": "1f2eb703b6a4b822b395cac4a37ed730cad0af98",
       "bootstrapSourceUrl": "https://github.com/ahzs645/SmartImposter-WebGPU/blob/19e2a3a70dec8f2d46e327bfc4c68c15e039cb28/pgmaps/pgmaps-engine.js"
     },
     {

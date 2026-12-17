@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { FrameQueue, LIVE_CAPABILITIES, MarkQueue, METER_KEY, ShapeQueue, framePoints, meterBoost, meterCap, frameLens, groomedSnowScene, groomedSnowTexture, liveLight,
-  frameLamps, partTransforms, readMeshes, readShape, rendererWork, shapeChange, skyStars } from './live.mjs'
+  frameLamps, partTransforms, readMeshes, readShape, rendererWork, shapeChange, skyStars, sceneVariants, loadPackFiles } from './live.mjs'
 import { encodeForest, lightFor, nightLightOf, prepareScene } from './scene.mjs'
 import { readFile } from 'node:fs/promises'
 
@@ -502,4 +502,33 @@ test('stars are read whole, at most 2048, and come out from -4 to -12 degrees', 
   for (let i = 1; i < shown.length; i++) assert.ok(shown[i] > shown[i - 1])
   assert.ok(Math.abs(light(-12).starLight * light(-12).exposure - light(-40).starLight * light(-40).exposure) < 1e-9)
   assert.equal(lightFor({ sunPosition: { elevationDegrees: -30, azimuthDegrees: 0 } }).starLight, undefined, 'a road view draws none')
+})
+
+test('an unstreamed snow window needs just its own models, with pack indices preserved', () => {
+  const variants = [{}, {}, {}, {}, {}]
+  const stem = index => ({ variant: { index } })
+  const prepared = { scene: { snowRuns: {}, environment: { ground: 'snow' } },
+    detailed: [stem(4), stem(4)], coarse: [stem(2)], props: [stem(3)], understory: [], grass: [] }
+  assert.deepEqual(sceneVariants(prepared, variants), [4, 2, 3])
+  prepared.detailed = [stem(1)]
+  assert.deepEqual(sceneVariants(prepared, variants), [1, 2, 3])
+  prepared.scene.liveTreeTiles = {}
+  assert.deepEqual(sceneVariants(prepared, variants), [0, 1, 2, 3, 4])
+  prepared.scene = {}
+  assert.deepEqual(sceneVariants(prepared, variants), [0, 1, 2, 3, 4])
+})
+
+test('model reads run in a bounded pool and account for every successful file', async () => {
+  const seen = new Set(), progress = []
+  let active = 0, peak = 0
+  await loadPackFiles(Array.from({ length: 17 }, (_, i) => i), async i => {
+    peak = Math.max(++active, peak)
+    await Promise.resolve()
+    seen.add(i)
+    --active
+  }, (done, total) => progress.push([done, total]))
+  assert.equal(seen.size, 17)
+  assert.equal(peak, 6)
+  assert.deepEqual(progress.at(-1), [17, 17])
+  await assert.rejects(loadPackFiles(['missing'], async () => { throw Error('missing') }, () => {}), /missing/)
 })

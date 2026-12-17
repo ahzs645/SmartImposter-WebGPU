@@ -329,3 +329,28 @@ export function meterBoost(reading, exposure, elevationDegrees) {
   if (!(reading > 0) || !(exposure > 0)) return 1
   return Math.min(meterCap(elevationDegrees), Math.max(1, METER_KEY / (reading * exposure)))
 }
+
+/** Streamed tiles may introduce any species. A fixed snow scene already knows every
+ * stem, including distant stands and props. Keep the pack's original indices. */
+export function sceneVariants(prepared, variants) {
+  if (prepared.scene.liveTreeTiles || !groomedSnowScene(prepared.scene)) return variants.map((_, i) => i)
+  const used = new Set()
+  for (const group of [prepared.detailed, prepared.coarse, prepared.props, prepared.understory, prepared.grass]) {
+    for (const stem of group) used.add(stem.variant.index)
+  }
+  return [...used]
+}
+
+/** Keep requests in flight while individual files finish. Decoding and uploading
+ * happen synchronously in the worker, one file at a time. */
+export async function loadPackFiles(names, read, progress) {
+  let next = 0, done = 0
+  async function run() {
+    while (next < names.length) {
+      const name = names[next++]
+      await read(name)
+      progress(++done, names.length)
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(names.length, 6) }, run))
+}
