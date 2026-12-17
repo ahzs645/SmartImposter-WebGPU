@@ -187,6 +187,29 @@
         "harness/src/techniques/forest/light.wgsl",
         "harness/src/techniques/tf_far_core.wgsl"
       ]
+    },
+    {
+      "file": "patches/0011-pgmaps-live-scenes.patch",
+      "purpose": "Draw PGMaps live scenes (live-frames-v1, scene-meshes-v1, frame-points-v1, snow-runs-v1, ground-marks-v1, mesh-shapes-v1, canopy-snow-v1, light-colour-v1; the light meter for auto-exposure-v1): page meshes (reshaped ones too) written into the forest G-buffer and lit, shadowed and hazed by its lighting pass, moving parts placed from each frame and given same-pixel temporal history, a sun shadow map of the meshes round the eye, soft points over the resolved picture, a groomed-snow mask with fine grooves, a height map of ground marks round the eye, falling snow and rain round the eye, snow on the crowns, sun and sky colours and the live light (night, cloud, rain on meshes), and a nearer near plane when a frame asks for one. The live light is compiled in only while used, so road-view shaders are unchanged; nothing runs until a page sends live data.",
+      "removeWhen": "Upstream offers host-supplied meshes, per-frame dynamic transforms, particles and surface masks in its combined renderer, or the integration moves these passes into an owned renderer module outside the patch series.",
+      "sha256": "ddce79b3c7ddf10eb85fc39fb262958087c62194fede09a173ae92e9777860d2",
+      "paths": [
+        "harness/src/gpu.rs",
+        "harness/src/lib.rs",
+        "harness/src/live_marks.rs",
+        "harness/src/live_scene.rs",
+        "harness/src/shaders/common.wgsl",
+        "harness/src/shaders/live_marks.wgsl",
+        "harness/src/shaders/live_mesh.wgsl",
+        "harness/src/shaders/live_meter.wgsl",
+        "harness/src/shaders/live_points.wgsl",
+        "harness/src/shaders/live_precip.wgsl",
+        "harness/src/shaders/live_shadow.wgsl",
+        "harness/src/techniques/forest/light.wgsl",
+        "harness/src/techniques/forest/live_light.wgsl",
+        "harness/src/techniques/near/temporal.wgsl",
+        "harness/src/techniques/tz_forest.rs"
+      ]
     }
   ],
   "overlay": [
@@ -210,8 +233,8 @@
       "file": "overlay/pgmaps/README.md",
       "target": "pgmaps/README.md",
       "mode": "100644",
-      "sha256": "5dc655932fb41888a9c58040f39bc8691f67cb7e0caa809a8782d489b764dacb",
-      "blob": "aa38f4be647b8a7b72a0a204d8ea316cc0a4b205",
+      "sha256": "c9f6e9c36451373375036d3e8d6d68a3e06669a19f9b19d269b8f77eac5895fb",
+      "blob": "86e010ac504e28c64ea6d1fbefa9ae021a56acf2",
       "bootstrapSourceUrl": "https://github.com/ahzs645/SmartImposter-WebGPU/blob/19e2a3a70dec8f2d46e327bfc4c68c15e039cb28/pgmaps/README.md"
     },
     {
@@ -233,8 +256,8 @@
       "file": "overlay/pgmaps/build.mjs",
       "target": "pgmaps/build.mjs",
       "mode": "100644",
-      "sha256": "fb4f45cfdf2b6010baf5e057b52796043d26b04cfb19275e568a8aeeebefe13f",
-      "blob": "ad2ff90d8745d3898a64eec306786fb9ae574d35",
+      "sha256": "784f9128d462b84f5513b4a0a3af9cd63c250e90a2d09895a3a8fc301b83b958",
+      "blob": "eef2ac2bc00d890ade05a4fcd47d6e901d682bb4",
       "bootstrapSourceUrl": "https://github.com/ahzs645/SmartImposter-WebGPU/blob/19e2a3a70dec8f2d46e327bfc4c68c15e039cb28/pgmaps/build.mjs"
     },
     {
@@ -262,19 +285,33 @@
       "bootstrapSourceUrl": "https://github.com/ahzs645/SmartImposter-WebGPU/blob/19e2a3a70dec8f2d46e327bfc4c68c15e039cb28/pgmaps/index.html"
     },
     {
+      "file": "overlay/pgmaps/live.mjs",
+      "target": "pgmaps/live.mjs",
+      "mode": "100644",
+      "sha256": "ccb385e7d116de362e33004301517bf397b13882780b571c56b8e874f857ab66",
+      "blob": "98b890f51c14e24e3f33c5604e4aefd3b940cbc1"
+    },
+    {
+      "file": "overlay/pgmaps/live.test.mjs",
+      "target": "pgmaps/live.test.mjs",
+      "mode": "100644",
+      "sha256": "03486a9d56095d47e03097ecba6c7674f7db253d8298d0ac459ce8bfce8ff1ab",
+      "blob": "c73d66e7422602c4cf42393d31dbb41d045f13f9"
+    },
+    {
       "file": "overlay/pgmaps/pgmaps-engine.js",
       "target": "pgmaps/pgmaps-engine.js",
       "mode": "100644",
-      "sha256": "c209bd2b3679012ece7152781afda00973efa93d066f0d231faf601d6e888df0",
-      "blob": "8d3e8f9e369eed34d5f557f570424a0cd0b2c442",
+      "sha256": "c36ccdacb95d3f8dd98f877c92a7bc46426ed1b62eea66d30cc52989631bbc34",
+      "blob": "f6893831400c15c5ddffa1b32802a0f5277944b4",
       "bootstrapSourceUrl": "https://github.com/ahzs645/SmartImposter-WebGPU/blob/19e2a3a70dec8f2d46e327bfc4c68c15e039cb28/pgmaps/pgmaps-engine.js"
     },
     {
       "file": "overlay/pgmaps/scene.mjs",
       "target": "pgmaps/scene.mjs",
       "mode": "100644",
-      "sha256": "1d69e9d27b28a51e34ed87983059b3c908362afdeddadec7b364bbf712141ff9",
-      "blob": "8f760f9dd355cf2518a81b9010f951ab6790f4ab",
+      "sha256": "41f4e6281025592d45ac61aa1e10a08b215d3eee2319181daedc8a5fc793ff9d",
+      "blob": "119d23a56d954d60ef6c9e0387428a70a7c54a44",
       "bootstrapSourceUrl": "https://github.com/ahzs645/SmartImposter-WebGPU/blob/19e2a3a70dec8f2d46e327bfc4c68c15e039cb28/pgmaps/scene.mjs"
     },
     {
@@ -314,8 +351,8 @@
     "unchangedOmittedSubtrees": "Validated by pinned Git tree identity; unrelated benchmark/media bytes are not downloaded."
   },
   "composition": {
-    "expectedTree": "d996d650439cb5c0ee20311752880059c40da9b6",
-    "inputsSha256": "93eca529140927e3657dd7fdf3ca3338575ff9bb1d379397cfac4a25bce33852",
+    "expectedTree": "2bea9cf0d2914a305c41764064d5259965ae5583",
+    "inputsSha256": "7dd470fe30e74765dd1d1358e659d0b06dff05f184a5486cf737010d5eddb372",
     "commitIdentity": {
       "name": "Integration Builder",
       "email": "noreply@local.invalid",

@@ -168,3 +168,131 @@ Chromium available to exercise a BC worker. The test uses a local example
 scene, checks motion and restoration at an odd viewport size and verifies
 tile addition, retry, eviction and growth past the original buffer sizes.
 Set `CHROMIUM` to override the default `/usr/bin/chromium` executable.
+
+## Live scenes
+
+The worker also takes a live scene (PGMaps `docs/engine-live-scenes.md`): a page that drives the
+view every frame with its own camera, its own solid meshes and soft points. It lists
+`live-frames-v1`, `scene-meshes-v1`, `snow-runs-v1` and `frame-points-v1`. The pure handling is in
+`live.mjs` (tested in `live.test.mjs`); the drawing is patch 0011 (`harness/src/live_scene.rs`,
+`forest/live_light.wgsl`). Nothing in it runs until a page sends live data, so a road view draws
+as before.
+
+- `pgmaps-frame` carries the camera, the moving parts' transforms and the points of one picture.
+  The worker keeps only the newest frame waiting and draws it at the full requested size (never the
+  half-size moving view), once, then answers `pgmaps-engine-frame { id, ms }` with the time from the
+  start of the draw to the GPU finishing it. A frame overtaken before it was drawn gets no answer of
+  its own; the newer answer stands for it. Frames before a scene, older ids and frames without a
+  usable camera are ignored. 300 ms after the last frame the view settles to 16 samples.
+- The near plane is the harness's 0.1 m unless a frame asks for a nearer one (at least 0.01 m).
+- `pgmaps-meshes` replaces the meshes; a new scene drops them. Each mesh is uploaded as it is
+  (position, normal, linear colour, 36 bytes a vertex; 32-bit indices) with one 128-byte record per
+  placement (package frame to the renderer's east/up/south, and its normal matrix). Moving parts
+  have one record each, rewritten when a frame's transforms change; a missing or all-zero
+  transform hides the part. Static meshes are drawn when their placements' box meets the view.
+- The meshes are written into the forest's G-buffer in its first pass as their own kind (3), so
+  the frame's single depth buffer hides them behind the ground and trees and the trees behind them,
+  and the one lighting pass gives them the sun, sky light, tree shadows traced through the stand
+  grid, GGX highlights from `roughness` and the same haze as the ground. `unlit` meshes show their
+  own colour on screen (the inverse of the exposure and tonemap), then haze. Moving parts write
+  alpha 2 into the lit picture. Reprojecting the still world cannot follow them, so the temporal
+  pass takes their history from the same pixel (what moves with a live camera stays nearly put on
+  the screen) and clips it to the current neighbourhood as usual, so a part crossing the screen
+  leaves no trail. When parts move the still-camera average restarts.
+- A 2048² sun shadow map, 96 m across and placed ahead of the eye (snapped to its texels), holds
+  every lit mesh. The ground, the trees and the meshes read it with four filtered taps, offset from
+  the surface further where the sun grazes it; it fades out at its edges. Meshes further away cast no shadow; they still take the trees' traced shadows.
+- Points are camera-facing discs (size across, opacity) drawn after the temporal pass over the
+  resolved picture, softened against the depth behind them. Each is lit by sun and sky and hazed
+  once, at its corners, so hundreds of large overlapping puffs near the eye stay cheap. Up to
+  8,192 a frame.
+- `snowRuns` becomes an RGBA8 texture at its own spacing: the groomed share and the doubled across
+  bearing (so a run's direction filters smoothly between posts). With snow on the ground, groomed
+  ground is smooth snow whatever its slope or canopy. Within about 5 m of the eye it carries
+  corduroy ridges 25 mm apart running along the run, anchored in 12 m lanes so a bending run keeps
+  them straight; they fade out before a pixel covers half a ridge. The faint seams between groomer
+  passes show to about 50 m. A scene with `snowRuns` and `environment.ground: 'snow'` grows no
+  generated grass, understory or ground plants (the snow buries them); its listed trees, debris and
+  treatments stand.
+- Stats gain `live { frames, skipped, parts, meshes, shown, points, shadowMap, marks }` once a live
+  scene has been driven.
+
+### Ground marks (`ground-marks-v1`)
+
+A frame's `marks` (start east, north, end east, north, half width, depth) are pressed into a height
+map round the eye (`harness/src/live_marks.rs`): 4096² texels of 16-bit float over 64 m (1.56 cm a
+texel), addressed by world position modulo its size, so following the eye only clears the 8 m strips
+that come into its window. The window moves once the eye is 12 m from its middle, so at least 20 m
+round the eye are always kept; farther marks are forgotten. Every frame message presses its marks,
+in order, even a frame whose picture is skipped (`MarkQueue` in `live.mjs`); `clearMarks` forgets the
+earlier ones first, and a new scene clears the map. A mark is a groove with rounded sides and a small
+raised lip, a depth of 1 being 6 cm; marks are added, so a later one over an earlier deepens it (to
+18 cm at most when read). Segments have flat ends, so the pieces of one line join with no bead. The
+nine mip levels are averaged again only over the rectangles that changed.
+
+The lighting pass tilts the ground's normal by the map's slope and darkens its hollows a little (they
+see less sky), on groomed snow, the engine's own snow and bare ground alike. The level it reads
+follows the pixel's footprint across the ground, so a 10 cm line stays smooth near the eye (a cubic
+B-spline read of the finest level) and fades rather than shimmers far off; marks fade out over the
+last 2 m of the window. Under cloud the sun no longer lights a groove's side, so it shows only as a
+faint hollow, as on a grey day.
+
+### Reshaped meshes (`mesh-shapes-v1`)
+
+A mesh declared `reshaped` keeps a copy of its vertices; a frame's `shapes` (by mesh id) replace its
+positions and, when given, its normals. Without normals each pixel takes its triangle's own facing
+(flat shading from the screen-space derivatives of its position). A shape stays until the next one
+for that mesh; shapes of skipped frames are kept, the newest per mesh winning (`ShapeQueue`). A
+shape for an unknown mesh, a mesh not declared reshaped, or with the wrong vertex count is refused
+with a `pgmaps-engine-trace` (stage `shape refused`, its id and reason) and changes nothing. A
+reshaped mesh may also be moving; a static reshaped mesh is never culled.
+
+### Light and weather
+
+A scene becomes live with its first `pgmaps-frame` or `pgmaps-meshes`. From then on everything in it
+(ground, trees, meshes, puffs, marks, groomed snow) is lit by the live light (`lightFor(env, { live:
+true })` in `scene.mjs`, `liveLight` in `live.mjs`):
+
+- The sun fades over its last few degrees and is gone below the horizon; `sun: 'daylight'` still
+  lifts a low or night sun to 6° as for a road view.
+- Cloud takes the direct sun away as the square of `cloudCover` (overcast, rain and snow: none, so
+  nothing casts a hard shadow), and brightens and greys the sky's light.
+- The sky's light eases to 70% of itself between 3° and the horizon, then halves every 2.9° down to
+  −6° and every 1.8° below, to 1% (night) by about −12°; the sky dome dims with it (to 4%), so dusk
+  and night are dark, meshes and puffs with them. Exposure adapts to that light as for a road view,
+  or, with `exposure: 'auto'` (`auto-exposure-v1`), as a camera's does:
+  - it is worked out from the sun for snow: with the sun 8° up or higher, sunlit snow on a slope
+    facing it (18° steeper than the sun's height; the page's sun and sky colours included) lands just
+    under white (a bright grey-white under full cloud), keeping its texture and the shadows' contrast;
+    as the sun sinks to 3° the meter moves to level snow in open shade, lit by the sky alone, shown at a
+    daylit luma of 0.73 (worked out through the display's tonemap, so a blue sky light is not shown
+    too dark); below 3° that exposure is held, so the sun's setting, twilight and night fall dark;
+  - and it meters the picture it draws (`harness/src/shaders/live_meter.wgsl`: the log-average
+    luminance of the lit picture before exposure, read back a frame or two late): a view darker
+    than a mid-grey key (0.37) is raised towards it, smoothly, at most 3 times with the sun 2° to 5°
+    up, less towards 8° and the horizon, never at 8° or higher nor below the horizon, and never
+    lowered. A view lying in the long shadows of a low sun is so shown in daylight.
+- Rain darkens meshes and makes them glossier, as it darkens bare ground; falling snow whitens their
+  upward faces.
+- Falling snow and rain are the engine's own (`shaders/live_precip.wgsl`): 12,000 flakes or 7,000
+  streaks in a 36 m box round the eye and ahead of it that wraps as the eye moves, slanted by
+  `windMs` (from the west: no direction is sent), lit and hazed as everything else and hidden by
+  what is nearer. They fall only on draws that carry a live frame, so a settled picture and a road
+  view have none.
+- Puffs are lit like the snow they come from (dust off bare ground, darker in rain), so they never
+  outshine the snow beside them in low or flat light; they are hazed with everything else. They are
+  not shadowed by the trees.
+- `forestLight.groundEV` applies to meshes and puffs (they stand on the ground and must match it,
+  the shaped snow of a jump beside the run's own snow); `canopyEV` stays with the trees.
+- `canopySnow` lays white, matte, untranslucent snow on foliage and branches, from the lit normal,
+  in the near meshes, the marched impostors and the far crowns alike, and whitens the inventory
+  canopy in the distance: 0.3-0.5 dusts what faces up, 1 loads every tier but the undersides.
+- `sunColour` and `skyColour` multiply the sun's and the sky's light. The sky dome and the haze are
+  multiplied by `skyColour` and pulled towards its hue as far as it is coloured, so a warm or cool
+  colour warms or cools the whole sky (white leaves the sky's own blue).
+
+The live light is compiled into the shaders (`const LIVE_LIGHT`) only while it is used: a road view's
+shaders are the same code as before it existed, and its pictures are pixel-identical. Turning it on
+rebuilds the renderer's passes once (when a scene first goes live after its first picture). A road
+view that sends `canopySnow`, `sunColour` or `skyColour` gets those fields with its own light. An
+environment that changes mid-ride is applied at the next frame without rebuilding anything.

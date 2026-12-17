@@ -1,4 +1,5 @@
 // Scene v1 is in local east/north/absolute elevation. SmartImposter is east/up/south.
+import { groomedSnowScene } from './live.mjs'
 // Compile the renderer's binary inputs without retaining duplicate arrays or changing the source scene.
 const FIELDS = ['x', 'y', 'z', 'species', 'height', 'crownWidth', 'tone']
 const DEBRIS_FIELDS = ['x', 'y', 'z', 'footprint']
@@ -70,7 +71,84 @@ const REFERENCE_LIGHT = groundLight(3.8, 38)
 const ADAPT_POWER = 0.6
 const ADAPT_MAX = 2.2
 
-export function lightFor(env = {}) {
+// Live scenes (live.mjs) light everything they draw from the sun and the sky as they are: the sun
+// sets (its light fades over its last few degrees), cloud takes the direct sun away (overcast casts
+// no hard shadow) and the sky's light falls through twilight to a dim night and brightens and
+// greys under cloud. Exposure adapts to that light as it does to the road view's.
+// The sky's light eases from SUNSET_TOP degrees to HORIZON_SKY of itself at the horizon, then
+// halves every TWILIGHT_HALVING degrees down to DUSK_DEGREES (plainly evening at -3, dim at -6) and
+// every NIGHTFALL_HALVING degrees below, to night (NIGHT_SKY) by about -12. The sky dome follows (to
+// SKY_DOME_FLOOR).
+const SUNSET_TOP = 3
+const HORIZON_SKY = 0.7
+const TWILIGHT_HALVING = 2.9
+const DUSK_DEGREES = -6
+const NIGHTFALL_HALVING = 1.8
+const NIGHT_SKY = 0.01
+const SKY_DOME_FLOOR = 0.04
+const smooth = (x) => x * x * (3 - 2 * x)
+function skyDim(drawnElevation, floor) {
+  if (drawnElevation >= SUNSET_TOP) return 1
+  if (drawnElevation >= 0) return HORIZON_SKY + (1 - HORIZON_SKY) * smooth(drawnElevation / SUNSET_TOP)
+  const dusk = HORIZON_SKY * 2 ** (Math.max(drawnElevation, DUSK_DEGREES) / TWILIGHT_HALVING)
+  return Math.max(floor, dusk * 2 ** (Math.min(0, drawnElevation - DUSK_DEGREES) / NIGHTFALL_HALVING))
+}
+function liveSky(drawnElevation, cloud) {
+  const dim = skyDim(drawnElevation, NIGHT_SKY)
+  const grey = cloud * cloud
+  return {
+    skyScale: dim * (1 + 0.8 * grey),
+    // how far cloud greys the sky's light (the shader's OVERCAST_SKY_TINT)
+    cloudGrey: grey,
+    // the sky dome's own brightness through the end of twilight, on top of the sky's colour by
+    // the sun's height, so a sky never glows over a dark night ground
+    skyDome: skyDim(drawnElevation, SKY_DOME_FLOOR),
+  }
+}
+const luminance = (c) => 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+const tint = (value) => Array.isArray(value) && value.length === 3 && value.every((v) => finite(v) && v >= 0) ? value : [1, 1, 1]
+// `exposure: 'auto'` (auto-exposure-v1, live scenes): metered as a camera is for snow, so that snow
+// in the light the view is seen in lands just under white (AUTO_KEY), its texture and the shadows'
+// contrast kept (the page's sun and sky colours included). With the sun high that is sunlit snow on a
+// slope facing it; as the sun sinks below SUN_METERED_ABOVE degrees its long shadows take the view,
+// and the meter moves to snow in open shade, lit by the sky. Below AUTO_HOLD_DEGREES the exposure is
+// held, so the sun's setting, twilight and night fall dark, brightness falling with the sun.
+const AUTO_HOLD_DEGREES = 3
+const SUN_METERED_ABOVE = [3, 8]
+// snow in open shade, lit by the sky alone, is shown at this luma (0-1) once the sun is low: daylit
+// blue-white, a little under the sunlit snow of a high sun, so the picture still falls with the sun
+const SHADE_LUMA = 0.73
+const SKY_UP = [0.13, 0.20, 0.36]   // the lighting pass's light from the sky on level ground
+const OVERCAST_SKY_TINT = [1.45, 1, 0.6]
+const aces = (x) => clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0, 1)
+// the exposure at which a surface of linear colour `rgb` is shown at `target` luma (display: ACES,
+// gamma 2.2, as common.wgsl `display`)
+function exposureShowing(rgb, target) {
+  const shown = (e) => luminance(rgb.map((c) => aces(c * e) ** (1 / 2.2)))
+  let lo = 0.05, hi = 64
+  if (shown(hi) < target) return hi
+  for (let i = 0; i < 40; i++) {
+    const mid = Math.sqrt(lo * hi)
+    if (shown(mid) < target) lo = mid
+    else hi = mid
+  }
+  return Math.sqrt(lo * hi)
+}
+const AUTO_KEY = 1.0
+// under full cloud, snow is metered to a bright grey-white, not white, so the trees and what moves
+// stand out against it
+const AUTO_KEY_OVERCAST = 0.62
+const AUTO_RANGE = [0.5, 16]
+const SNOW_ALBEDO = 0.75
+const SKY_LIGHT = 0.197 // the luminance of the lighting pass's light from the sky on level ground
+const FACING_SLOPE_DEGREES = 18
+const CLOUD_GREY_LUMINANCE = 0.07 // how much the overcast grey (OVERCAST_SKY_TINT) adds to the sky's luminance
+function liveSun(drawnElevation, cloud) {
+  const clearSun = drawnElevation > 0 ? 0.9 + 3.7 * Math.sqrt(Math.sin(drawnElevation * Math.PI / 180)) : 0
+  return clearSun * smooth(clamp((drawnElevation + 1) / 4, 0, 1)) * (1 - cloud * cloud)
+}
+
+export function lightFor(env = {}, { live = false } = {}) {
   const light = env.forestLight
   const stops = v => finite(v) ? clamp(v, -2, 2) : 0
   const colour = n => Number.isInteger(n) && n >= 0 && n <= 0xffffff
@@ -84,10 +162,36 @@ export function lightFor(env = {}) {
   const drawnElevation = env.sun === 'daylight' ? Math.max(6, asked.elevationDegrees) : asked.elevationDegrees
   const cloud = env.cloudCover ?? 0.25
   const visibility = env.visibilityKm ?? 55
-  const intensity = drawnElevation > 0 ? (0.9 + 3.7 * Math.sqrt(Math.sin(drawnElevation * Math.PI / 180))) * (1 - 0.72 * cloud) : 0
+  const clearSun = drawnElevation > 0 ? 0.9 + 3.7 * Math.sqrt(Math.sin(drawnElevation * Math.PI / 180)) : 0
+  const sky = live ? liveSky(drawnElevation, cloud) : null
+  const intensity = live ? liveSun(drawnElevation, cloud) : clearSun * (1 - 0.72 * cloud)
   const daylight = clamp((drawnElevation + 4) / 8, 0, 1)
-  const fall = clamp((REFERENCE_LIGHT / groundLight(intensity, drawnElevation)) ** ADAPT_POWER, 1, ADAPT_MAX)
-  const exposure = lerp(NIGHT_EXPOSURE, BASE_EXPOSURE * fall, daylight) * 2 ** (env.exposureStops ?? 0)
+  const lit = live
+    ? intensity * Math.max(0, Math.sin(drawnElevation * Math.PI / 180)) + 0.6 * sky.skyScale
+    : groundLight(intensity, drawnElevation)
+  const fall = clamp((REFERENCE_LIGHT / lit) ** ADAPT_POWER, 1, ADAPT_MAX)
+  let exposure = lerp(NIGHT_EXPOSURE, BASE_EXPOSURE * fall, daylight) * 2 ** (env.exposureStops ?? 0)
+  if (live && env.exposure === 'auto') {
+    const held = Math.max(drawnElevation, AUTO_HOLD_DEGREES)
+    const heldSky = liveSky(held, cloud)
+    const metered = smooth(clamp((held - SUN_METERED_ABOVE[0]) / (SUN_METERED_ABOVE[1] - SUN_METERED_ABOVE[0]), 0, 1))
+    const sunOnSnow = liveSun(held, cloud) * luminance(tint(env.sunColour)) / Math.PI
+      * Math.max(0, Math.sin((held + FACING_SLOPE_DEGREES) * Math.PI / 180))
+    const skyOnSnow = SKY_LIGHT * heldSky.skyScale * (1 + CLOUD_GREY_LUMINANCE * heldSky.cloudGrey) * luminance(tint(env.skyColour))
+    const snow = SNOW_ALBEDO * (sunOnSnow + skyOnSnow)
+    const key = AUTO_KEY + (AUTO_KEY_OVERCAST - AUTO_KEY) * heldSky.cloudGrey
+    const sunMetered = key / Math.max(snow, 1e-4)
+    let metered_exposure = sunMetered
+    if (metered < 1) {
+      // the shade meter: level snow lit by the sky alone, in the sky's colour
+      const skyTint = tint(env.skyColour)
+      const shade = SKY_UP.map((c, i) => SNOW_ALBEDO * c * heldSky.skyScale * skyTint[i]
+        * (1 + (OVERCAST_SKY_TINT[i] - 1) * heldSky.cloudGrey))
+      const shadeMetered = exposureShowing(shade, SHADE_LUMA + (key - 1) * 0.3)
+      metered_exposure = shadeMetered + (sunMetered - shadeMetered) * metered
+    }
+    exposure = clamp(metered_exposure, AUTO_RANGE[0], AUTO_RANGE[1]) * 2 ** (finite(env.exposureStops) ? env.exposureStops : 0)
+  }
   const sun = { elevation: asked.elevationDegrees, azimuth: asked.azimuthDegrees, drawnElevation, drawnAzimuth: asked.azimuthDegrees, exposure }
   return {
     sun, intensity, exposure, cloud, forestLight, snow: env.ground === 'snow' ? 1 : 0,
@@ -97,6 +201,7 @@ export function lightFor(env = {}) {
     viaLook: env.look === 'via',
     wetGround: env.weather === 'rain' && env.ground !== 'snow',
     wind: env.look === 'via' ? 0 : clamp(finite(env.windMs) ? env.windMs : 1, 0, 20),
+    ...(live ? { live: sky } : {}),
   }
 }
 
@@ -986,15 +1091,18 @@ export function prepareScene(scene, variants) {
   const byName = new Map(variants.map((variant, index) => [variant.id, { ...variant, index }]))
   const detailed = treesOf(scene.trees, byName, scene.origin, terrain, mask)
   const coarse = coarseForest(scene, grids, terrain, mask, byName)
-  const ground = groundLayer(scene, terrain, mask, byName, region, false, MAX_GROUND_PLANTS)
+  // Under groomed snow (a live scene's `snowRuns` with snow on the ground) the generated
+  // understory, grass and ground plants are buried; trees, debris and treatments still stand.
+  const buried = groomedSnowScene(scene)
+  const ground = buried ? [] : groundLayer(scene, terrain, mask, byName, region, false, MAX_GROUND_PLANTS)
   const props = [
     ...debrisOf(scene.debris, byName, scene.origin, terrain),
     ...treatedOf(scene.treated, byName, scene.origin, terrain),
     ...ground,
   ]
   // Keep fine understory optional. A late streamed tile always takes priority.
-  const understory = groundLayer(scene, terrain, mask, byName, region, true, MAX_GROUND_PLANTS - ground.length)
-  const grass = grassCarpet(scene, terrain, mask, byName, region)
+  const understory = buried ? [] : groundLayer(scene, terrain, mask, byName, region, true, MAX_GROUND_PLANTS - ground.length)
+  const grass = buried ? [] : grassCarpet(scene, terrain, mask, byName, region)
   return {
     scene, terrain, detailed, coarse, props, understory, grass, mask, region,
     tileTrees(data, fields, species) {

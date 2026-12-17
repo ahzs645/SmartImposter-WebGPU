@@ -42,7 +42,7 @@ try {
   run('cargo', ['build', '--release', '--locked', '-p', 'si_web_harness', '--target', 'wasm32-unknown-unknown', '--features', 'pgmaps'])
   run(cli, ['--target', 'web', '--out-dir', join(staging, 'pkg'),
     join(root, 'target', 'wasm32-unknown-unknown', 'release', 'si_web_harness.wasm')])
-  for (const name of ['pgmaps-engine.js', 'scene.mjs', 'index.html', 'example-view.js']) {
+  for (const name of ['pgmaps-engine.js', 'scene.mjs', 'live.mjs', 'index.html', 'example-view.js']) {
     await cp(join(directory, name), join(staging, name))
   }
   await cp(join(root, 'LICENSE'), join(staging, 'LICENSE-SMARTIMPOSTER'))

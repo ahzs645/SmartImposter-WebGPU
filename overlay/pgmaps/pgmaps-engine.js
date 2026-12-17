@@ -1,9 +1,13 @@
 import init, { Harness, take_errors, unbrotli } from './pkg/si_web_harness.js'
 import { applyTileUpdates, encodeInstanceUpdate, encodeForest, lightFor, prepareScene } from './scene.mjs'
+import { FrameQueue, LIVE_IDLE_MS, MarkQueue, ShapeQueue, framePoints, frameLens, groomedSnowTexture, liveLight, meterBoost,
+  partTransforms, readMeshes, readShape } from './live.mjs'
 
 const ENGINE = 'smartimposter'
 const CAPABILITIES = ['forest-light-v1', 'packed-arrays', 'packed-arrays-v2', 'stand-components-v1', 'stand-fields-v1',
-  'live-tree-tiles-v1', 'tree-tile-route-v1', 'viewing-gap-v1', 'render-options-v1', 'bc-species-v1']
+  'live-tree-tiles-v1', 'tree-tile-route-v1', 'viewing-gap-v1', 'render-options-v1', 'bc-species-v1',
+  'live-frames-v1', 'scene-meshes-v1', 'snow-runs-v1', 'frame-points-v1', 'ground-marks-v1', 'mesh-shapes-v1',
+  'canopy-snow-v1', 'light-colour-v1', 'auto-exposure-v1']
 const TECHNIQUE = 'forest'
 const MAX_PIXELS = 1_300_000
 const options = new URL(import.meta.url).searchParams
@@ -13,6 +17,32 @@ let moving = false, idleTimer
 function resetMotion() {
   clearTimeout(idleTimer)
   moving = false
+}
+// Live scenes (live.mjs): while frames arrive each is drawn once at full size, with its moving
+// parts and points; LIVE_IDLE_MS after the last one the view settles as a road view does.
+const frames = new FrameQueue()
+// Marks are pressed from every frame message, drawn or skipped; shapes stay until replaced.
+const marks = new MarkQueue()
+const shapes = new ShapeQueue()
+let live = false, liveTimer, pendingMeshes = null, liveParts = 0, liveLoaded = false
+let liveDrawn = 0, marksUsed = false, reshapedMeshes = new Map()
+// Once a scene is driven live (a frame or meshes), its light is the live scenes' own (scene.mjs
+// lightFor): the sun sets, cloud takes it away and the sky's light dims at night.
+let liveScene = false, appliedLive = null
+// exposure: 'auto': the metered raise over the exposure worked out from the sun, eased frame by frame
+let boost = 1
+// A live frame's GPU work may still be running while the next frame is recorded (at most
+// LIVE_IN_FLIGHT), so recording and drawing overlap; its answer goes out when the GPU is done.
+const LIVE_IN_FLIGHT = 2
+let inFlight = 0
+function endLive() {
+  clearTimeout(liveTimer)
+  live = false
+  frames.reset()
+  marks.reset()
+  shapes.reset()
+  pendingMeshes = null
+  liveScene = false
 }
 function samePose(a, b) {
   return a && b && a.position.every((v, i) => v === b.position[i]) &&
@@ -94,13 +124,13 @@ let canvas, viewport, harness, assetPromise
 let requestedScene, scene, camera, environment, appliedEnvironment
 let asset, bufferedForest, frameShape, pendingTiles, tiles = new Map()
 let revision = 0, renderedRevision = -1, samples = 0, lastFrameAt = -Infinity, lastStatsAt = 0
-let frameTime = 0, frames = 0, gpuMs = 0
+let frameTime = 0, frameCount = 0, gpuMs = 0
 let resolutionScale = 1, maxFps = 0
 let scheduled = false, rendering = false, failed = false
 
 function schedule() {
-  if (failed || scheduled || rendering || !harness || !camera || !requestedScene) return
-  if (samples >= (moving ? 1 : SETTLE_SAMPLES) && renderedRevision === revision) return
+  if (failed || scheduled || rendering || inFlight >= LIVE_IN_FLIGHT || !harness || !camera || !requestedScene) return
+  if (samples >= (moving || live ? 1 : SETTLE_SAMPLES) && renderedRevision === revision) return
   scheduled = true
   self.requestAnimationFrame((now) => {
     scheduled = false
@@ -139,11 +169,13 @@ function shapeOf(lens) {
 
 async function draw(now) {
   rendering = true
+  const begun = performance.now()
   try {
     assetPromise ??= loadAssets(harness)
     asset = await assetPromise
     const serial = revision
-    const lens = camera
+    const liveFrame = frames.take()
+    const lens = liveFrame ? frameLens(liveFrame) : camera
     const shape = shapeOf(lens)
     const resize = !frameShape || frameShape.width !== shape.width || frameShape.height !== shape.height || frameShape.fov !== shape.fov
     const newScene = scene?.scene !== requestedScene
@@ -156,7 +188,43 @@ async function draw(now) {
       bufferedForest = encodeForest(scene)
       harness.load_terrain(scene.terrain.bytes)
       harness.load_scene(bufferedForest.bytes)
-      trace('prepared scene', { stems: bufferedForest.count })
+      if (liveLoaded || marksUsed) harness.live_clear()
+      liveLoaded = false
+      marksUsed = false
+      liveParts = 0
+      reshapedMeshes = new Map()
+      const snow = groomedSnowTexture(requestedScene.snowRuns)
+      if (snow) harness.set_groomed_snow(snow.columns, snow.rows, snow.west, snow.south, snow.spacing, snow.rgba)
+      else harness.set_groomed_snow(0, 0, 0, 0, 1, new Uint8Array(0))
+      trace('prepared scene', { stems: bufferedForest.count, groomedSnow: !!snow })
+    }
+    if (pendingMeshes) {
+      const { meshes, parts, vertices, triangles, shapes: reshaped } = pendingMeshes
+      pendingMeshes = null
+      // (forgetting the meshes forgets the marks too: press them again below)
+      if (liveLoaded || marksUsed) harness.live_clear()
+      marksUsed = false
+      for (const m of meshes) {
+        harness.live_add_mesh(m.positions, m.normals, m.colors, m.indices, m.instances, m.moving, m.unlit, m.roughness, m.reshaped)
+      }
+      harness.live_commit()
+      liveParts = parts
+      liveLoaded = true
+      reshapedMeshes = reshaped
+      trace('scene meshes', { meshes: meshes.length, parts, vertices, triangles, reshaped: reshaped.size })
+    }
+    const pressed = marks.take()
+    if (pressed.clear || pressed.marks.length) {
+      harness.live_marks(pressed.clear, pressed.marks)
+      marksUsed = true
+    }
+    for (const shape of shapes.take()) {
+      const read = readShape(shape, reshapedMeshes)
+      let refused = read.error
+      if (!refused) {
+        try { harness.live_shape(read.index, read.positions, read.normals) } catch (error) { refused = String(error?.message ?? error) }
+      }
+      if (refused) trace('shape refused', { id: shape?.id, reason: refused })
     }
 
     const batches = (pendingTiles ?? []).filter(b => b.generation === scene.scene.liveTreeTiles?.generation)
@@ -188,9 +256,17 @@ async function draw(now) {
       canvas.height = shape.height
       harness.set_viewport(shape.width, shape.height, shape.fov)
     }
-    const lighting = lightFor(environment ?? scene.scene.environment)
-    if (appliedEnvironment !== environment || newScene) {
+    const env = environment ?? scene.scene.environment
+    const lighting = lightFor(env, { live: liveScene })
+    const extra = liveLight(env ?? {}, lighting, liveScene)
+    // The live light is compiled into the shaders only while it is used: a road view's shaders stay
+    // the same code as before it existed. Turning it on or off builds the renderer's passes again.
+    const shadersChanged = harness.set_live_shaders(extra.on)
+    if (appliedEnvironment !== environment || newScene || appliedLive !== liveScene) {
       harness.set_light(lighting.sun.drawnAzimuth, lighting.sun.drawnElevation, lighting.intensity, lighting.exposure, 1)
+      harness.set_live_light(extra.on, extra.canopySnow, extra.skyScale, extra.weather, extra.windEast, extra.windSouth,
+        extra.cloudGrey, extra.skyDome, ...extra.sun, ...extra.sky)
+      appliedLive = liveScene
       harness.set_weather(lighting.cloud, lighting.snow, lighting.extinction, lighting.wind, lighting.viaLook, lighting.wetGround)
       const { canopyEV, groundEV, floor } = lighting.forestLight
       harness.set_forest_light(canopyEV, groundEV, !!floor, floor?.litter ?? 0, floor?.moss ?? 0, floor?.cut ?? 0)
@@ -218,24 +294,51 @@ async function draw(now) {
       harness.set_motion(false)
     }
     if (newScene) globalThis.siLiveTiles = !!scene.scene.liveTreeTiles
-    if (newScene || resize) harness.start(TECHNIQUE)
+    if (newScene || resize || shadersChanged) harness.start(TECHNIQUE)
+    const metering = liveScene && env?.exposure === 'auto'
+    harness.set_meter(metering)
+    if (metering) {
+      const wanted = meterBoost(harness.metered_light(), lighting.exposure, lighting.sun.drawnElevation)
+      boost += (wanted - boost) * 0.12
+      harness.set_exposure(lighting.exposure * boost)
+    } else if (boost !== 1) {
+      boost = 1
+      harness.set_exposure(lighting.exposure)
+    }
     else if (refresh) harness.refresh_meshes()
-    const inMotion = moving
+    const inMotion = moving && !live
     harness.set_motion(inMotion)
+    if (liveFrame) harness.live_frame(liveFrame.near ?? 0, partTransforms(liveFrame.transforms, liveParts), framePoints(liveFrame.points))
     const gap = lens.viewingGap
     harness.set_viewing_gap(gap?.bearingDegrees ?? 0, gap?.halfAngleDegrees ?? 0, gap?.lengthMeters ?? 0)
     const [east, north, height] = lens.position
     const started = performance.now()
     harness.frame(east, height, -north, lens.bearingDegrees, clamp(lens.pitchDegrees, -89.99, 89.99))
-    await harness.work_done()
-    // Drain timestamp results even when the consumer does not need a stats message this frame.
-    const span = JSON.parse(harness.gpu_span_names()).length + 2
-    const timings = harness.take_gpu_samples()
-    if (timings.length >= span) gpuMs = timings[timings.length - span + 1]
-    const errors = take_errors()
-    if (errors) throw new Error(errors)
+    const finished = () => {
+      // Drain timestamp results even when the consumer does not need a stats message this frame.
+      const span = JSON.parse(harness.gpu_span_names()).length + 2
+      const timings = harness.take_gpu_samples()
+      if (timings.length >= span) gpuMs = timings[timings.length - span + 1]
+      const errors = take_errors()
+      if (errors) throw new Error(errors)
+      if (liveFrame) {
+        liveDrawn++
+        send('pgmaps-engine-frame', { id: liveFrame.id, ms: performance.now() - begun })
+      }
+    }
+    if (liveFrame && !newScene && !resize && !batches.length) {
+      inFlight++
+      harness.work_done().then(() => {
+        inFlight--
+        finished()
+        schedule()
+      }).catch(reportError)
+    } else {
+      await harness.work_done()
+      finished()
+    }
     frameTime += performance.now() - started
-    frames++
+    frameCount++
     lastFrameAt = now
     renderedRevision = serial
     if (revision === serial) samples++
@@ -257,10 +360,16 @@ async function draw(now) {
         treeTiles: { count: tiles.size }, meshes: stats['mesh plants'], march: stats['instances marched'],
         far: stats['far items drawn (64 records each)'], farRecords: stats['far records'],
         visibilityKm: (environment ?? scene.scene.environment)?.visibilityKm, moving: inMotion, nearLoaded: !globalThis.siDeferNear, samples,
-        gpuMs, frameMs: frameTime / frames,
+        gpuMs, frameMs: frameTime / frameCount,
         sun: lighting.sun, forestLight: lighting.forestLight, version: asset.version,
+        // Only once a live scene has been driven, so a road view's stats keep their fields.
+        ...(liveLoaded || liveDrawn ? { live: {
+          frames: liveDrawn, skipped: frames.skipped, parts: liveParts, meshes: stats['live meshes'] ?? 0,
+          shown: stats['live moving parts shown'] ?? 0, points: stats['live points'] ?? 0, shadowMap: !!stats['live shadow map'],
+          marks: stats['live marks pressed'] ?? 0,
+        } } : {}),
       })
-      frames = frameTime = 0
+      frameCount = frameTime = 0
       lastStatsAt = now
     }
   } finally {
@@ -287,6 +396,7 @@ async function receive(data) {
       break
     case 'pgmaps-scene':
       resetMotion()
+      endLive()
       requestedScene = data.scene
       camera = requestedScene?.camera
       pendingTiles = null
@@ -300,6 +410,34 @@ async function receive(data) {
           camera.viewingGap?.lengthMeters === data.viewingGap?.lengthMeters) return
       } else if (automatic) move()
       camera = data
+      break
+    case 'pgmaps-frame':
+      if (!requestedScene) return
+      // marks and shapes count even when this frame's picture is never drawn
+      if (marks.push(data)) shapes.offer(data.shapes)
+      liveScene = true
+      if (!frames.offer(data)) {
+        changed()
+        return
+      }
+      resetMotion()
+      camera = frameLens(data)
+      live = true
+      clearTimeout(liveTimer)
+      liveTimer = setTimeout(() => {
+        live = false
+        changed()
+      }, LIVE_IDLE_MS)
+      break
+    case 'pgmaps-meshes':
+      if (!requestedScene) return
+      liveScene = true
+      try {
+        pendingMeshes = readMeshes(data.meshes)
+      } catch (error) {
+        send('pgmaps-engine-error', { message: error.message, fatal: false })
+        return
+      }
       break
     case 'pgmaps-environment':
       environment = data
