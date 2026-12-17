@@ -1,8 +1,16 @@
 diff --git a/harness/src/gpu.rs b/harness/src/gpu.rs
-index f1ed729..438d586 100644
+index f1ed729..6fc8750 100644
 --- a/harness/src/gpu.rs
 +++ b/harness/src/gpu.rs
-@@ -120,7 +120,7 @@ impl FrameInfo {
+@@ -94,6 +94,7 @@ pub struct FrameInfo {
+     pub right: Vec3,
+     pub up: Vec3,
+     pub fwd: Vec3,
++    pub fov_y_deg: f32,
+     pub tan_half_fov: f32,
+     pub aspect: f32,
+     /// angle one pixel covers (rad): 2 tan(fov / 2) / height
+@@ -120,7 +121,7 @@ impl FrameInfo {
          let up = right.cross(fwd);
          let aspect = width as f32 / height as f32;
          let fov = fov_y_deg.to_radians();
@@ -11,7 +19,15 @@ index f1ed729..438d586 100644
          let view_rel = Mat4::look_to_rh(Vec3::ZERO, fwd, up);
          let view_proj_rel = proj * view_rel;
          let view_proj = view_proj_rel * Mat4::from_translation(-cam.pos);
-@@ -189,6 +189,14 @@ pub struct FrameUniform {
+@@ -134,6 +135,7 @@ impl FrameInfo {
+             right,
+             up,
+             fwd,
++            fov_y_deg,
+             tan_half_fov: (fov * 0.5).tan(),
+             aspect,
+             pixel_angle: 2.0 * (fov * 0.5).tan() / height as f32,
+@@ -189,6 +191,16 @@ pub struct FrameUniform {
      pub weather: [f32; 4],
      pub forest: [[f32; 4]; 3],
      pub style: [u32; 4],
@@ -23,10 +39,12 @@ index f1ed729..438d586 100644
 +    /// night-light-v1: the real sun the sky is drawn from while the moon is the light; w the moon
 +    /// disc's brightness (0: none)
 +    pub sky_sun: [f32; 4],
++    /// the moon's light scattered in the sky: rgb overhead, w how many times that at the horizon
++    pub moon_sky: [f32; 4],
  }
  
  impl FrameUniform {
-@@ -200,7 +208,7 @@ impl FrameUniform {
+@@ -200,7 +212,7 @@ impl FrameUniform {
              cam_pos: v4(f.cam.pos, f.tan_half_fov),
              cam_right: v4(f.right, f.aspect),
              cam_up: v4(f.up, f.pixel_angle),
@@ -35,7 +53,7 @@ index f1ed729..438d586 100644
              prev_cam_pos: v4(f.prev_pos, 0.0),
              sun_dir: v4(light.sun_dir, light.sun_intensity),
              params: [light.exposure, light.haze, forest_radius, terrain_half],
-@@ -210,6 +218,10 @@ impl FrameUniform {
+@@ -210,6 +222,11 @@ impl FrameUniform {
              weather: [0.0; 4],
              style: [0; 4],
              forest: [[0., 0., 0., 1.], [0., 0., 0., 1.], [0.; 4]],
@@ -43,10 +61,11 @@ index f1ed729..438d586 100644
 +            sun_tint: [1.0, 1.0, 1.0, 1.0],
 +            sky_tint: [1.0, 1.0, 1.0, 0.0],
 +            sky_sun: [0.0; 4],
++            moon_sky: [0.0; 4],
          }
      }
  }
-@@ -351,6 +363,10 @@ pub struct Ctx {
+@@ -351,6 +368,12 @@ pub struct Ctx {
      pub timer: Timer,
      pub light: Light,
      pub fov_y_deg: f32,
@@ -54,10 +73,12 @@ index f1ed729..438d586 100644
 +    pub live: crate::live_scene::Live,
 +    /// compile the live scenes' light into the shaders made from now on (`shader`)
 +    pub live_shaders: bool,
++    /// a scene that frames drive: its sun shadows are traced for speed (forest/live_light.wgsl)
++    pub live_shadows: bool,
  }
  
  impl Ctx {
-@@ -365,7 +381,9 @@ impl Ctx {
+@@ -365,7 +388,9 @@ impl Ctx {
      /// A shader module from WGSL source with shaders/common.wgsl in front of it: the `Frame`
      /// block's type, the sky, the haze, the plant lighting and the octahedral mappings.
      pub fn shader(&self, label: &str, source: &str) -> wgpu::ShaderModule {
@@ -69,7 +90,7 @@ index f1ed729..438d586 100644
      }
  
 diff --git a/harness/src/lib.rs b/harness/src/lib.rs
-index 5ca1306..037c08c 100644
+index 5ca1306..350ba45 100644
 --- a/harness/src/lib.rs
 +++ b/harness/src/lib.rs
 @@ -8,6 +8,8 @@
@@ -85,11 +106,11 @@ index 5ca1306..037c08c 100644
      forest: [[f32; 4]; 3],
      via_look: bool,
      wet_ground: bool,
-+    live_light: [[f32; 4]; 4],
++    live_light: [[f32; 4]; 5],
  }
  
  /// The techniques built into this harness: a JSON list of { name, about }.
-@@ -153,7 +156,10 @@ impl Harness {
+@@ -153,7 +156,11 @@ impl Harness {
              mapped_at_creation: false,
          });
          let timer = Timer::new(&device, features.contains(wgpu::Features::TIMESTAMP_QUERY));
@@ -97,34 +118,50 @@ index 5ca1306..037c08c 100644
          let ctx = Ctx {
 +            live,
 +            live_shaders: false,
++            live_shadows: false,
              targets: Targets::new(&device, width, height),
              device,
              queue,
-@@ -201,6 +207,7 @@ impl Harness {
+@@ -201,6 +208,7 @@ impl Harness {
              forest: [[0., 0., 0., 1.], [0., 0., 0., 1.], [0.; 4]],
              via_look: false,
              wet_ground: false,
-+            live_light: [[0.0, 1.0, 0.0, 0.0], [1.0, 1.0, 1.0, 1.0], [1.0, 1.0, 1.0, 0.0], [0.0; 4]],
++            live_light: [[0.0, 1.0, 0.0, 0.0], [1.0, 1.0, 1.0, 1.0], [1.0, 1.0, 1.0, 0.0], [0.0; 4], [0.0; 4]],
          })
      }
  
-@@ -425,6 +432,7 @@ impl Harness {
+@@ -223,6 +231,13 @@ impl Harness {
+         Ok(())
+     }
+ 
++    /// Live scenes: the next frame's lens, in the picture's present size. Nothing is made again: what
++    /// was sorted for the old lens (how far off a plant may still be marched, the far field's tiles)
++    /// is judged by each frame's own.
++    pub fn set_lens(&mut self, fov_y_deg: f32) {
++        if 0.0 < fov_y_deg && fov_y_deg < 180.0 { self.ctx.fov_y_deg = fov_y_deg; }
++    }
++
+     /// The adapter and its limits, as JSON.
+     pub fn adapter_info(&self) -> String {
+         self.adapter_info.clone()
+@@ -425,6 +440,8 @@ impl Harness {
          };
          let cam = Camera { pos: glam::Vec3::new(x, y, z), yaw, pitch };
          self.still = if self.last.as_ref().is_some_and(|l| l.cam == cam) { self.still + 1 } else { 0 };
 +        if self.ctx.live.take_changed() { self.still = 0; }
++        if self.ctx.live_shadows && self.last.as_ref().is_some_and(|l| l.fov_y_deg != self.ctx.fov_y_deg) { self.still = 0; }
          let (w, h) = (self.ctx.targets.width, self.ctx.targets.height);
          let mut info = FrameInfo::new(cam, self.ctx.fov_y_deg, w, h, self.frame_index, self.still, self.last.as_ref());
          info.viewing_gap = self.viewing_gap;
-@@ -435,6 +443,7 @@ impl Harness {
+@@ -435,6 +452,7 @@ impl Harness {
          uniform.style[1] = u32::from(self.via_look);
          uniform.style[2] = u32::from(self.wet_ground);
          uniform.style[0] = u32::from(scene.has_widths());
-+        [uniform.live, uniform.sun_tint, uniform.sky_tint, uniform.sky_sun] = self.live_light;
++        [uniform.live, uniform.sun_tint, uniform.sky_tint, uniform.sky_sun, uniform.moon_sky] = self.live_light;
          self.ctx.queue.write_buffer(&self.ctx.frame_buffer, 0, bytemuck::bytes_of(&uniform));
  
          let screen = match self.surface.get_current_texture() {
-@@ -444,12 +453,22 @@ impl Harness {
+@@ -444,12 +462,22 @@ impl Harness {
          let screen_view = screen.texture.create_view(&Default::default());
          let mut enc = self.ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
          self.ctx.timer.begin_frame();
@@ -147,14 +184,14 @@ index 5ca1306..037c08c 100644
          self.ctx.timer.read_back(pending, self.frame_index);
          self.ctx.queue.present(screen);
  
-@@ -510,6 +529,123 @@ impl Harness {
+@@ -510,6 +538,154 @@ impl Harness {
          self.ctx.timer.enabled()
      }
  
 +    /// Live scenes: forget the meshes, moving parts and points (a new scene).
 +    pub fn live_clear(&mut self) {
-+        let Ctx { device, live, .. } = &mut self.ctx;
-+        live.clear(device);
++        let Ctx { device, queue, live, .. } = &mut self.ctx;
++        live.clear(device, queue);
 +    }
 +
 +    /// Live scenes: one mesh in the package frame (x east, y north, z up). `instances` holds 16
@@ -197,11 +234,13 @@ index 5ca1306..037c08c 100644
 +        if exposure.is_finite() && exposure > 0.0 { self.ctx.light.exposure = exposure; }
 +    }
 +
-+    /// Compile the live scenes' light into the renderer's shaders (or out again). Returns whether
-+    /// that changed: the caller then starts the technique again, which builds them anew.
-+    pub fn set_live_shaders(&mut self, on: bool) -> bool {
-+        let changed = self.ctx.live_shaders != on;
-+        self.ctx.live_shaders = on;
++    /// Compile the live scenes' light into the renderer's shaders (or out again), and for a scene
++    /// that frames drive (`driven`) its shadows too. Returns whether that changed: the caller then
++    /// starts the technique again, which builds them anew.
++    pub fn set_live_shaders(&mut self, on: bool, driven: bool) -> bool {
++        let next = (on || driven, driven);
++        let changed = (self.ctx.live_shaders, self.ctx.live_shadows) != next;
++        (self.ctx.live_shaders, self.ctx.live_shadows) = next;
 +        changed
 +    }
 +
@@ -218,9 +257,9 @@ index 5ca1306..037c08c 100644
 +            [[finite(canopy_snow, 0.0).min(1.0), finite(sky_scale, 1.0), finite(weather, 0.0), 1.0],
 +             [finite(sun_r, 1.0), finite(sun_g, 1.0), finite(sun_b, 1.0), finite(sky_dome, 1.0).min(1.0)],
 +             [finite(sky_r, 1.0), finite(sky_g, 1.0), finite(sky_b, 1.0), finite(cloud_grey, 0.0).min(1.0)],
-+             self.live_light[3]]
++             self.live_light[3], self.live_light[4]]
 +        } else {
-+            [[0.0, 1.0, 0.0, 0.0], [1.0, 1.0, 1.0, 1.0], [1.0, 1.0, 1.0, 0.0], [0.0; 4]]
++            [[0.0, 1.0, 0.0, 0.0], [1.0, 1.0, 1.0, 1.0], [1.0, 1.0, 1.0, 0.0], [0.0; 4], [0.0; 4]]
 +        };
 +        if next != self.live_light {
 +            self.live_light = next;
@@ -245,6 +284,16 @@ index 5ca1306..037c08c 100644
 +        }
 +    }
 +
++    /// night-light-v1: the moon's light scattered in the sky, overhead (linear), and how many times
++    /// that it is at the horizon. Zeros: none. Call before `set_live_light`, which keeps it.
++    pub fn set_moon_sky(&mut self, r: f32, g: f32, b: f32, horizon: f32) {
++        let next = [r, g, b, horizon].map(|v| if v.is_finite() { v.max(0.0) } else { 0.0 });
++        if next != self.live_light[4] {
++            self.live_light[4] = next;
++            self.still = 0;
++        }
++    }
++
 +    pub fn live_commit(&mut self) {
 +        let Ctx { device, queue, live, .. } = &mut self.ctx;
 +        live.commit(device, queue);
@@ -255,6 +304,25 @@ index 5ca1306..037c08c 100644
 +    pub fn live_frame(&mut self, near: f32, transforms: &[f32], points: &[f32]) {
 +        let Ctx { queue, live, .. } = &mut self.ctx;
 +        live.set_frame(queue, near, transforms, points);
++    }
++
++    /// Live scenes: this frame's lamps (12 numbers each, package frame) and the light of strength 1 on
++    /// a surface that faces one 10 m ahead. Empty: none.
++    pub fn live_lamps(&mut self, lamps: &[f32], unit: f32) {
++        let Ctx { queue, live, .. } = &mut self.ctx;
++        live.set_lamps(queue, lamps, unit);
++    }
++
++    /// Live scenes: the sky's stars (five numbers each: unit direction east, north, up; brightness;
++    /// warmth), kept until replaced. Empty: none.
++    pub fn set_stars(&mut self, stars: &[f32]) {
++        let Ctx { device, queue, live, .. } = &mut self.ctx;
++        live.set_stars(device, queue, stars);
++    }
++
++    /// Live scenes: the light of a star of brightness 1 in the sky as it is now (0: none are seen).
++    pub fn set_star_light(&mut self, light: f32) {
++        self.ctx.live.set_star_light(light);
 +    }
 +
 +    /// Live scenes: a groomed-snow grid (live_scene.rs `set_groomed_snow`); zero columns clears it.
@@ -271,7 +339,7 @@ index 5ca1306..037c08c 100644
      /// The technique's counters and the harness's own, as a JSON object.
      pub fn stats(&self) -> String {
          let mut items: Vec<(String, f64)> = Vec::new();
-@@ -522,6 +658,7 @@ impl Harness {
+@@ -522,6 +698,7 @@ impl Harness {
          if let Some((_, t)) = &self.technique {
              items.extend(t.stats());
          }
@@ -567,10 +635,10 @@ index 0000000..43881e4
 +}
 diff --git a/harness/src/live_scene.rs b/harness/src/live_scene.rs
 new file mode 100644
-index 0000000..9bb6c20
+index 0000000..5fe38c4
 --- /dev/null
 +++ b/harness/src/live_scene.rs
-@@ -0,0 +1,896 @@
+@@ -0,0 +1,1042 @@
 +//! Live scenes (PGMaps `live-frames-v1`, `scene-meshes-v1`, `frame-points-v1`, `snow-runs-v1`).
 +//!
 +//! A page drives a live scene every frame: its own camera, solid meshes it supplies (some of them
@@ -598,6 +666,8 @@ index 0000000..9bb6c20
 +/// Metres either side of the centre along the sun.
 +const SHADOW_DEPTH: f32 = 400.0;
 +pub const MAX_POINTS: usize = 8192;
++pub const MAX_LAMPS: usize = 4;
++pub const MAX_STARS: usize = 2048;
 +/// Half the size across of the box of falling snow or rain round the eye (m).
 +const PRECIP_HALF: f32 = 18.0;
 +const RECORD_FLOATS: usize = 32;
@@ -649,6 +719,52 @@ index 0000000..9bb6c20
 +    marks: [f32; 4],
 +}
 +
++/// One lamp of `shaders/live_lamps.wgsl`.
++#[repr(C)]
++#[derive(Clone, Copy, PartialEq, Pod, Zeroable)]
++struct Lamp {
++    /// harness world, w the reach (m)
++    at: [f32; 4],
++    /// w the cosine of the beam's half angle
++    way: [f32; 4],
++    /// the light on a surface that faces it 10 m ahead, w the cosine where the beam's edge begins
++    light: [f32; 4],
++}
++
++#[repr(C)]
++#[derive(Clone, Copy, PartialEq, Pod, Zeroable)]
++struct Lamps {
++    count: [u32; 4],
++    lamp: [Lamp; MAX_LAMPS],
++}
++
++/// A frame's lamps (`frame-lamps-v1`), 12 numbers each in the package frame: where, the way it points,
++/// its colour, strength, reach (m) and half angle (degrees). `unit`: the light of strength 1 on a
++/// surface that faces it 10 m ahead. One that gives no light or is not finite is left out.
++fn read_lamps(values: &[f32], unit: f32) -> Lamps {
++    let mut out = Lamps::zeroed();
++    if !(unit.is_finite() && unit > 0.0) { return out; }
++    out.count[1] = unit.to_bits();
++    for v in values.chunks_exact(12) {
++        let n = out.count[0] as usize;
++        if n == MAX_LAMPS { break; }
++        let way = Vec3::new(v[3], v[5], -v[4]).normalize_or_zero();
++        // blue snow and the display's curve wash a lamp's colour out: deepened so that it shows as sent
++        let colour = Vec3::new(v[6], v[7], v[8]).max(Vec3::ZERO);
++        let top = colour.max_element().max(1e-6);
++        let light = (colour / top).powf(1.5) * top * v[9] * unit;
++        if !v.iter().all(|x| x.is_finite()) || way == Vec3::ZERO || light.max_element() <= 0.0 || v[10] <= 0.0 || v[11] <= 0.0 { continue; }
++        let half = v[11].min(180.0).to_radians();
++        out.lamp[n] = Lamp {
++            at: [v[0], v[2], -v[1], v[10]],
++            way: [way.x, way.y, way.z, half.cos()],
++            light: [light.x, light.y, light.z, (half * 0.4).cos()],
++        };
++        out.count[0] += 1;
++    }
++    out
++}
++
 +struct Mesh {
 +    vertices: wgpu::Buffer,
 +    indices: wgpu::Buffer,
@@ -698,7 +814,7 @@ index 0000000..9bb6c20
 +}
 +
 +fn shader(device: &wgpu::Device, label: &str, source: &str) -> wgpu::ShaderModule {
-+    let full = format!("const LIVE_LIGHT: bool = true;\n{}\n{}", include_str!("shaders/common.wgsl"), source);
++    let full = format!("const LIVE_LIGHT: bool = true;\n{}\n{}\n{}", include_str!("shaders/common.wgsl"), include_str!("shaders/live_lamps.wgsl"), source);
 +    device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(full.into()) })
 +}
 +
@@ -732,6 +848,15 @@ index 0000000..9bb6c20
 +    casters: bool,
 +    points: wgpu::Buffer,
 +    point_count: u32,
++    stars_layout: wgpu::BindGroupLayout,
++    stars_pipeline: wgpu::RenderPipeline,
++    stars: wgpu::Buffer,
++    star_count: u32,
++    stars_u: wgpu::Buffer,
++    /// the light of a star of brightness 1 tonight (0: none are drawn)
++    star_light: f32,
++    lamps_u: wgpu::Buffer,
++    lamps: Lamps,
 +    uniform: wgpu::Buffer,
 +    u: LiveU,
 +    /// the lighting pass's group 3 (forest/live_light.wgsl)
@@ -768,6 +893,7 @@ index 0000000..9bb6c20
 +                uniform_entry(0, vf),
 +                storage_entry(1, wgpu::ShaderStages::VERTEX),
 +                wgpu::BindGroupLayoutEntry { binding: 2, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None },
++                uniform_entry(3, wgpu::ShaderStages::VERTEX),
 +            ],
 +        });
 +        let fr = wgpu::ShaderStages::FRAGMENT;
@@ -781,6 +907,7 @@ index 0000000..9bb6c20
 +                wgpu::BindGroupLayoutEntry { binding: 4, visibility: fr, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison), count: None },
 +                wgpu::BindGroupLayoutEntry { binding: 5, visibility: fr, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None },
 +                wgpu::BindGroupLayoutEntry { binding: 6, visibility: fr, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
++                uniform_entry(7, fr),
 +            ],
 +        });
 +
@@ -828,6 +955,7 @@ index 0000000..9bb6c20
 +                uniform_entry(0, vf),
 +                uniform_entry(1, vf),
 +                wgpu::BindGroupLayoutEntry { binding: 2, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None },
++                uniform_entry(3, wgpu::ShaderStages::VERTEX),
 +            ],
 +        });
 +        let over = Some(wgpu::ColorTargetState {
@@ -875,6 +1003,32 @@ index 0000000..9bb6c20
 +            cache: None,
 +        });
 +
++        let stars_layout = points_layout.clone();
++        let stars_module = shader(device, "live stars", include_str!("shaders/live_stars.wgsl"));
++        let stars_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
++            label: Some("live stars"),
++            layout: Some(&layout(&stars_layout, "live stars")),
++            vertex: wgpu::VertexState { module: &stars_module, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
++            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleStrip, ..Default::default() },
++            depth_stencil: None,
++            multisample: Default::default(),
++            fragment: Some(wgpu::FragmentState {
++                module: &stars_module,
++                entry_point: Some("fs"),
++                compilation_options: Default::default(),
++                targets: &[Some(wgpu::ColorTargetState {
++                    format: HDR_FORMAT,
++                    blend: Some(wgpu::BlendState {
++                        color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add },
++                        alpha: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Zero, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add },
++                    }),
++                    write_mask: wgpu::ColorWrites::COLOR,
++                })],
++            }),
++            multiview_mask: None,
++            cache: None,
++        });
++
 +        let tex = |label: &str, format: wgpu::TextureFormat, w: u32, h: u32, usage: wgpu::TextureUsages| device.create_texture(&wgpu::TextureDescriptor {
 +            label: Some(label), size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1,
 +            dimension: wgpu::TextureDimension::D2, format, usage, view_formats: &[],
@@ -897,7 +1051,10 @@ index 0000000..9bb6c20
 +        queue.write_buffer(&uniform, 0, bytemuck::bytes_of(&u));
 +        let runs_view = runs.create_view(&Default::default());
 +        let marks = crate::live_marks::Marks::new(device, queue);
-+        let light_bind = Self::light_group(device, &light_layout, &uniform, &runs_view, &runs_sampler, &empty_shadow, &compare, &marks);
++        let lamps = Lamps::zeroed();
++        let lamps_u = device.create_buffer(&wgpu::BufferDescriptor { label: Some("live lamps"), size: std::mem::size_of::<Lamps>() as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
++        queue.write_buffer(&lamps_u, 0, bytemuck::bytes_of(&lamps));
++        let light_bind = Self::light_group(device, &light_layout, &uniform, &runs_view, &runs_sampler, &empty_shadow, &compare, &marks, &lamps_u);
 +        let small = |label| device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size: 256, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
 +        Live {
 +            mesh_layout, mesh_pipeline, shadow_layout, shadow_pipeline, points_layout, points_pipeline,
@@ -909,6 +1066,9 @@ index 0000000..9bb6c20
 +            parts: Vec::new(), part_shown: Vec::new(), last_transforms: Vec::new(), changed: false, casters: false,
 +            points: device.create_buffer(&wgpu::BufferDescriptor { label: Some("live points"), size: (MAX_POINTS * 32) as u64, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }),
 +            point_count: 0,
++            stars_layout, stars_pipeline, stars: small("live stars"), star_count: 0, star_light: 0.0,
++            stars_u: device.create_buffer(&wgpu::BufferDescriptor { label: Some("live stars tonight"), size: 16, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }),
++            lamps_u, lamps,
 +            uniform, u, light_layout, light_bind, runs_view, runs_sampler, shadow_view: None, empty_shadow, compare, triangles: 0.0, marks,
 +            meter: Meter::new(device),
 +        }
@@ -916,7 +1076,7 @@ index 0000000..9bb6c20
 +
 +    #[allow(clippy::too_many_arguments)]
 +    fn light_group(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, uniform: &wgpu::Buffer, runs: &wgpu::TextureView,
-+                   runs_sampler: &wgpu::Sampler, shadow: &wgpu::TextureView, compare: &wgpu::Sampler, marks: &crate::live_marks::Marks) -> wgpu::BindGroup {
++                   runs_sampler: &wgpu::Sampler, shadow: &wgpu::TextureView, compare: &wgpu::Sampler, marks: &crate::live_marks::Marks, lamps: &wgpu::Buffer) -> wgpu::BindGroup {
 +        device.create_bind_group(&wgpu::BindGroupDescriptor {
 +            label: Some("live light"),
 +            layout,
@@ -928,17 +1088,18 @@ index 0000000..9bb6c20
 +                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(compare) },
 +                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&marks.sample_view) },
 +                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Sampler(&marks.sampler) },
++                wgpu::BindGroupEntry { binding: 7, resource: lamps.as_entire_binding() },
 +            ],
 +        })
 +    }
 +
 +    fn rebind_light(&mut self, device: &wgpu::Device) {
 +        let shadow = self.shadow_view.as_ref().unwrap_or(&self.empty_shadow);
-+        self.light_bind = Self::light_group(device, &self.light_layout, &self.uniform, &self.runs_view, &self.runs_sampler, shadow, &self.compare, &self.marks);
++        self.light_bind = Self::light_group(device, &self.light_layout, &self.uniform, &self.runs_view, &self.runs_sampler, shadow, &self.compare, &self.marks, &self.lamps_u);
 +    }
 +
 +    /// Forget every mesh, part and point (a new scene).
-+    pub fn clear(&mut self, device: &wgpu::Device) {
++    pub fn clear(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
 +        self.meshes.clear();
 +        self.records.clear();
 +        self.parts.clear();
@@ -947,6 +1108,7 @@ index 0000000..9bb6c20
 +        self.mesh_bind = None;
 +        self.shadow_bind = None;
 +        self.point_count = 0;
++        self.set_lamps(queue, &[], 0.0);
 +        self.casters = false;
 +        self.changed = true;
 +        self.triangles = 0.0;
@@ -1105,6 +1267,37 @@ index 0000000..9bb6c20
 +        if !packed.is_empty() {
 +            queue.write_buffer(&self.points, 0, bytemuck::cast_slice(&packed));
 +        }
++    }
++
++    /// This frame's lamps (`read_lamps`); empty: none.
++    pub fn set_lamps(&mut self, queue: &wgpu::Queue, values: &[f32], unit: f32) {
++        let next = read_lamps(values, unit);
++        if next != self.lamps {
++            self.lamps = next;
++            queue.write_buffer(&self.lamps_u, 0, bytemuck::bytes_of(&next));
++        }
++    }
++
++    /// The page's stars (`sky-stars-v1`): five numbers each, the unit direction east, north and up,
++    /// brightness and warmth. They stay until replaced; empty: none.
++    pub fn set_stars(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, values: &[f32]) {
++        let mut packed: Vec<f32> = Vec::with_capacity(values.len() / 5 * 8);
++        for v in values.chunks_exact(5).take(MAX_STARS) {
++            let d = Vec3::new(v[0], v[2], -v[1]).normalize_or_zero();
++            if !v.iter().all(|x| x.is_finite()) || d == Vec3::ZERO || v[3] <= 0.0 { continue; }
++            packed.extend_from_slice(&[d.x, d.y, d.z, v[3].min(1.0), v[4].clamp(0.0, 1.0), 0.0, 0.0, 0.0]);
++        }
++        self.star_count = (packed.len() / 8) as u32;
++        let bytes: &[u8] = bytemuck::cast_slice(&packed);
++        if bytes.len() as u64 > self.stars.size() {
++            self.stars = device.create_buffer(&wgpu::BufferDescriptor { label: Some("live stars"), size: (MAX_STARS * 32) as u64, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
++        }
++        if !bytes.is_empty() { queue.write_buffer(&self.stars, 0, bytes); }
++    }
++
++    /// The light of a star of brightness 1 in the sky as it is now (0: none are seen).
++    pub fn set_star_light(&mut self, light: f32) {
++        self.star_light = if light.is_finite() { light.max(0.0) } else { 0.0 };
 +    }
 +
 +    /// A new shape for a reshaped mesh: positions in its own coordinates, as many as it was declared
@@ -1295,7 +1488,8 @@ index 0000000..9bb6c20
 +    pub fn draw_points(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, targets: &crate::gpu::Targets, timer: &crate::gpu::Timer,
 +                       frame: &FrameInfo, enc: &mut wgpu::CommandEncoder) {
 +        let falling = std::mem::take(&mut self.precip_now) && self.precip.0 > 0.5;
-+        if self.point_count == 0 && !falling { return; }
++        let starry = self.star_count > 0 && self.star_light > 0.0;
++        if self.point_count == 0 && !falling && !starry { return; }
 +        let depth = wgpu::BindingResource::TextureView(&targets.depth_view);
 +        let points_bind = (self.point_count > 0).then(|| device.create_bind_group(&wgpu::BindGroupDescriptor {
 +            label: Some("live points"),
@@ -1304,8 +1498,22 @@ index 0000000..9bb6c20
 +                wgpu::BindGroupEntry { binding: 0, resource: self.frame_buffer.as_entire_binding() },
 +                wgpu::BindGroupEntry { binding: 1, resource: self.points.as_entire_binding() },
 +                wgpu::BindGroupEntry { binding: 2, resource: depth.clone() },
++                wgpu::BindGroupEntry { binding: 3, resource: self.lamps_u.as_entire_binding() },
 +            ],
 +        }));
++        let stars_bind = starry.then(|| {
++            queue.write_buffer(&self.stars_u, 0, bytemuck::cast_slice(&[self.star_light, 0.0, 0.0, 0.0]));
++            device.create_bind_group(&wgpu::BindGroupDescriptor {
++                label: Some("live stars"),
++                layout: &self.stars_layout,
++                entries: &[
++                    wgpu::BindGroupEntry { binding: 0, resource: self.frame_buffer.as_entire_binding() },
++                    wgpu::BindGroupEntry { binding: 1, resource: self.stars.as_entire_binding() },
++                    wgpu::BindGroupEntry { binding: 2, resource: depth.clone() },
++                    wgpu::BindGroupEntry { binding: 3, resource: self.stars_u.as_entire_binding() },
++                ],
++            })
++        });
 +        let mut precip_count = 0;
 +        let precip_bind = falling.then(|| {
 +            let rain = self.precip.0 < 1.5;
@@ -1322,6 +1530,7 @@ index 0000000..9bb6c20
 +                    wgpu::BindGroupEntry { binding: 0, resource: self.frame_buffer.as_entire_binding() },
 +                    wgpu::BindGroupEntry { binding: 1, resource: self.precip_u.as_entire_binding() },
 +                    wgpu::BindGroupEntry { binding: 2, resource: depth.clone() },
++                    wgpu::BindGroupEntry { binding: 3, resource: self.lamps_u.as_entire_binding() },
 +                ],
 +            })
 +        });
@@ -1336,6 +1545,11 @@ index 0000000..9bb6c20
 +        if (targets.width, targets.height) != (targets.depth.width(), targets.depth.height()) {
 +            pass.set_viewport(0.0, 0.0, targets.width as f32, targets.height as f32, 0.0, 1.0);
 +            pass.set_scissor_rect(0, 0, targets.width, targets.height);
++        }
++        if let Some(bind) = &stars_bind {
++            pass.set_pipeline(&self.stars_pipeline);
++            pass.set_bind_group(0, bind, &[]);
++            pass.draw(0..4, 0..self.star_count);
 +        }
 +        if let Some(bind) = &precip_bind {
 +            pass.set_pipeline(&self.precip_pipeline);
@@ -1468,10 +1682,10 @@ index 0000000..9bb6c20
 +    }
 +}
 diff --git a/harness/src/shaders/common.wgsl b/harness/src/shaders/common.wgsl
-index 054c1f5..3387e85 100644
+index 054c1f5..1fe6aec 100644
 --- a/harness/src/shaders/common.wgsl
 +++ b/harness/src/shaders/common.wgsl
-@@ -25,6 +25,53 @@ struct Frame {
+@@ -25,6 +25,55 @@ struct Frame {
      moss: vec4f,       // w = ground gain
      cut: vec4f,        // w = palette enabled
      style: vec4u,       // x: PGMaps scene, y: VIA convention, z: rain on bare ground
@@ -1482,6 +1696,8 @@ index 054c1f5..3387e85 100644
 +    // night-light-v1: while the moon is the light (sun_dir points at it), xyz the real sun the sky is
 +    // drawn from, w the moon disc's brightness (0: no override)
 +    sky_sun: vec4f,
++    // the moon's light scattered in the sky: rgb overhead, w how many times that at the horizon
++    moon_sky: vec4f,
 +}
 +
 +// The sun the sky is drawn from: the light's own, or the real sun while the moon lights the scene.
@@ -1525,7 +1741,7 @@ index 054c1f5..3387e85 100644
  }
  
  const PI: f32 = 3.14159265;
-@@ -107,7 +154,11 @@ fn frame_basis(f: vec3f) -> Basis {
+@@ -107,7 +156,11 @@ fn frame_basis(f: vec3f) -> Basis {
  fn frame_dir(cell: vec2f, n: f32) -> vec3f { return hemi_oct_decode(cell / (n - 1.0)); }
  
  // ---------------------------------------------------------------- sky, haze, tonemap
@@ -1538,7 +1754,7 @@ index 054c1f5..3387e85 100644
  
  fn cloud_fbm(p_in: vec2f) -> f32 {
      var p = p_in;
-@@ -124,7 +175,8 @@ fn cloud_fbm(p_in: vec2f) -> f32 {
+@@ -124,7 +177,8 @@ fn cloud_fbm(p_in: vec2f) -> f32 {
  // The forest scene's sky with its painted fair-weather cumulus (main.rgen skyColor with the
  // volumetric clouds off: what a reference picture is taken with).
  fn sky_color(frame: Frame, d: vec3f) -> vec3f {
@@ -1548,12 +1764,14 @@ index 054c1f5..3387e85 100644
      let y = clamp(d.y, -1.0, 1.0);
      let zenith = vec3f(0.045, 0.14, 0.46);
      let horizon = vec3f(0.40, 0.56, 0.80);
-@@ -153,12 +205,25 @@ fn sky_color(frame: Frame, d: vec3f) -> vec3f {
+@@ -153,12 +207,27 @@ fn sky_color(frame: Frame, d: vec3f) -> vec3f {
              c += vec3f(60.0, 52.0, 40.0) * (1.0 - frame.weather.x);
          }
      }
 +    if (LIVE_LIGHT && frame.live.w > 0.5) {
 +        c = tint_sky(frame, c) * frame.sun_tint.w;
++        let low = 1.0 - max(y, 0.0);
++        c += frame.moon_sky.rgb * mix(1.0, frame.moon_sky.w, low * low * low);
 +        if (frame.sky_sun.w > 0.0) {
 +            // the moon's disc and a faint halo, in its own colour, dimmed by cloud
 +            let m = max(dot(d, frame.sun_dir.xyz), 0.0);
@@ -1576,7 +1794,7 @@ index 054c1f5..3387e85 100644
  }
  
  // Aerial perspective over a surface `t` metres away along `d`: every lit surface ends with this.
-@@ -266,6 +331,12 @@ fn shade_plant(frame: Frame, tx: Texel, look: PlantLook, sun_vis: f32, d: vec3f,
+@@ -266,6 +335,12 @@ fn shade_plant(frame: Frame, tx: Texel, look: PlantLook, sun_vis: f32, d: vec3f,
      let spread = clamp(tx.vis.y, 0.2, 1.0);
      // (an impostor's normal faces the viewer: main.rgen)
      let n_dir = select(tx.normal, -tx.normal, dot(tx.normal, d) > 0.0);
@@ -1589,7 +1807,7 @@ index 054c1f5..3387e85 100644
      let n = select(n_dir * spread, n_dir, foliage_only);
      let sky_vis = clamp(tx.vis.x + (2.0 / 3.0) * (tx.vis.z - 0.5) * 3.0, 0.0, 1.0);
      let ao = tx.albedo_ao.a * mix(0.7, 1.0, sky_vis);
-@@ -289,7 +360,8 @@ fn shade_plant(frame: Frame, tx: Texel, look: PlantLook, sun_vis: f32, d: vec3f,
+@@ -289,7 +364,8 @@ fn shade_plant(frame: Frame, tx: Texel, look: PlantLook, sun_vis: f32, d: vec3f,
      }
      let sky_up = vec3f(0.13, 0.20, 0.36);
      let ground = vec3f(0.05, 0.06, 0.035);
@@ -1599,6 +1817,61 @@ index 054c1f5..3387e85 100644
      if (frame.counters.w != 0u) {
          return debug_view(frame, n, albedo, ao, sh, albedo / PI * E * max(ndl, 0.0) * sh + albedo * amb * ao);
      }
+diff --git a/harness/src/shaders/live_lamps.wgsl b/harness/src/shaders/live_lamps.wgsl
+new file mode 100644
+index 0000000..a4bc460
+--- /dev/null
++++ b/harness/src/shaders/live_lamps.wgsl
+@@ -0,0 +1,49 @@
++// A live frame's lamps (`frame-lamps-v1`, live_scene.rs `set_lamps`): small beams that light what the
++// sun lights. Each shader that includes this declares the block itself:
++//     var<uniform> lamps: Lamps;
++// With no lamps `lamps.count.x` is 0 and nothing here runs.
++
++struct Lamp {
++    at: vec4f,    // xyz where it is (the harness's world), w its reach (m)
++    way: vec4f,   // xyz the way it points, w the cosine of the beam's half angle
++    light: vec4f, // rgb its light on a surface that faces it 10 m ahead (as sun_color), w the cosine where its edge begins
++}
++struct Lamps {
++    count: vec4u, // x how many; y (a float's bits) the light of strength 1 on a surface that faces one 10 m ahead
++    lamp: array<Lamp, 4>,
++}
++struct LampLight {
++    to: vec3f,    // unit, from the point to the lamp
++    e: vec3f,     // its light on a surface that faces it, in the middle of its beam
++    beam: f32,    // how far inside the beam the point is, 0-1: applied last, so the beam's edge stays soft
++}
++
++// Inverse square far off; inside about 12 m it levels off.
++const LAMP_SOFT: f32 = 150.0;
++// What an eye used to the lamp makes of its light (`lamp_eased`): what lies near or faces it is never
++// burnt out, so it keeps the lamp's colour, and what is lit at a glancing angle 10 m off still shows.
++const LAMP_MOST: f32 = 0.37; // of the light of strength 1 at 10 m, the most any surface is shown
++const LAMP_GAIN: f32 = 1.86;
++
++fn lamp_light(lamp: Lamp, p: vec3f) -> LampLight {
++    let v = lamp.at.xyz - p;
++    let d2 = dot(v, v);
++    let to = v / sqrt(max(d2, 1e-6));
++    let k = d2 / (lamp.at.w * lamp.at.w);
++    var o: LampLight;
++    o.to = to;
++    o.e = vec3f(0.0);
++    o.beam = 0.0;
++    if (k >= 1.0) { return o; }
++    o.beam = smoothstep(lamp.way.w, lamp.light.w, dot(-to, lamp.way.xyz));
++    o.beam *= o.beam; // (a soft toe: the ground near a lamp would show an edge)
++    let window = (1.0 - k * k) * (1.0 - k * k);
++    o.e = lamp.light.rgb * (window * (100.0 + LAMP_SOFT) / (d2 + LAMP_SOFT));
++    return o;
++}
++
++// The light `e` on a surface (already less for its angle; `count`: the block's), eased by its brightness, its hue kept.
++fn lamp_eased(e: vec3f, count: vec4u) -> vec3f {
++    let x = LAMP_GAIN * e;
++    return x / (1.0 + max(x.r, max(x.g, x.b)) / (LAMP_MOST * bitcast<f32>(count.y)));
++}
 diff --git a/harness/src/shaders/live_marks.wgsl b/harness/src/shaders/live_marks.wgsl
 new file mode 100644
 index 0000000..5f2cc48
@@ -1795,12 +2068,13 @@ index 0000000..1ae75e0
 +}
 diff --git a/harness/src/shaders/live_points.wgsl b/harness/src/shaders/live_points.wgsl
 new file mode 100644
-index 0000000..b2a7b50
+index 0000000..245b1a2
 --- /dev/null
 +++ b/harness/src/shaders/live_points.wgsl
-@@ -0,0 +1,60 @@
-+// A live frame's soft points (puffs of snow or dust): camera-facing discs drawn over the resolved
-+// picture, lit by the sun and the sky, hazed, and faded where they meet what is behind them.
+@@ -0,0 +1,124 @@
++// A live frame's soft points (puffs of snow or dust, and the grains among them): camera-facing discs
++// drawn over the resolved picture, lit by the sun, the sky and the frame's lamps, hazed, and faded
++// where they meet what is behind them.
 +
 +struct Point {
 +    p: vec4f,   // xyz the harness's world, w size across (m)
@@ -1810,12 +2084,21 @@ index 0000000..b2a7b50
 +@group(0) @binding(0) var<uniform> frame: Frame;
 +@group(0) @binding(1) var<storage, read> points: array<Point>;
 +@group(0) @binding(2) var depth_tex: texture_depth_2d;
++@group(0) @binding(3) var<uniform> lamps: Lamps;
++
++// Points smaller than this are specks with an edge; larger than PUFF, clouds with a lit and a shaded side.
++const SPECK: f32 = 0.08;
++const PUFF: f32 = 0.2;
++// No point is drawn with a smaller radius than this (pixels); one made larger is made fainter.
++const LEAST: f32 = 0.75;
 +
 +struct V {
 +    @builtin(position) clip: vec4f,
 +    @location(0) uv: vec2f,
-+    @location(1) @interpolate(flat) info: vec4f, // x opacity, y radius, z view depth, w distance
-+    @location(2) @interpolate(flat) colour: vec3f,
++    @location(1) @interpolate(flat) info: vec4f,  // x opacity, y radius (m), z view depth, w a speck's radius in pixels (0: a puff)
++    @location(2) @interpolate(flat) bright: vec3f,
++    @location(3) @interpolate(flat) shade: vec3f,
++    @location(4) @interpolate(flat) axis: vec3f,  // towards the lit side: right, up, towards the eye
 +}
 +
 +@vertex
@@ -1823,48 +2106,102 @@ index 0000000..b2a7b50
 +    let pt = points[ii];
 +    let corner = vec2f(f32(vi & 1u) * 2.0 - 1.0, f32(vi >> 1u) * 2.0 - 1.0);
 +    let rel = pt.p.xyz - frame.cam_pos.xyz;
-+    let r = 0.5 * pt.p.w;
-+    let at = rel + (frame.cam_right.xyz * corner.x + frame.cam_up.xyz * corner.y) * r;
-+    var o: V;
-+    o.clip = frame.view_proj * vec4f(at, 1.0);
-+    o.uv = corner;
++    let size = pt.p.w;
++    let r = 0.5 * size;
 +    let dist = max(length(rel), 1e-3);
-+    o.info = vec4f(pt.q.x, r, dot(rel, frame.cam_fwd.xyz), dist);
-+    // One colour for the whole puff, worked out at its corners (the haze reads the sky, which is
-+    // too dear to repeat for every pixel of hundreds of overlapping discs).
++    let depth = dot(rel, frame.cam_fwd.xyz);
++    let pixel = max(depth, 1e-3) * frame.cam_up.w;
++    let shown = max(r, LEAST * pixel);
++    var alpha = clamp(pt.q.x, 0.0, 1.0) * max((r / shown) * (r / shown), 0.15);
++    // a puff thins as the eye goes into it; a speck only at the lens
++    if (size > PUFF) { alpha *= smoothstep(1.0, 3.0, dist); } else { alpha *= clamp((depth - 0.25) / 0.5, 0.0, 1.0); }
++    var o: V;
++    o.uv = corner;
++    o.info = vec4f(alpha, r, depth, 0.0);
++    o.bright = vec3f(0.0);
++    o.shade = vec3f(0.0);
++    o.axis = vec3f(0.0, 0.0, 1.0);
++    o.clip = vec4f(2.0, 2.0, 2.0, 1.0);
++    if (alpha <= 0.002 || depth <= frame.cam_fwd.w) { return o; }
++    var across = shown;
++    if (size < SPECK) {
++        // half a pixel more, for its edge
++        o.info.w = shown / pixel;
++        across += 0.5 * pixel;
++    }
++    let at = rel + (frame.cam_right.xyz * corner.x + frame.cam_up.xyz * corner.y) * across;
++    o.clip = frame.view_proj * vec4f(at, 1.0);
++    // Its colours are worked out at its corners (the haze reads the sky, which is too dear to repeat
++    // for every pixel of hundreds of overlapping discs).
 +    let dir = rel / dist;
 +    let L = frame.sun_dir.xyz;
++    let E = sun_color(frame);
 +    var sky_up = vec3f(0.13, 0.20, 0.36);
 +    if (LIVE_LIGHT && frame.live.w > 0.5) { sky_up *= sky_light_scale(frame); }
-+    // a small cloud of snow grains, lit as the snow it was kicked up from: the sun on it as on level
-+    // snow, a little more on its sunward side, the sky's light from above; with the ground's gain
-+    // (forestLight.groundEV). It never outshines the snow beside it in low or flat light.
-+    let lit = sun_color(frame) / PI * (0.8 * max(L.y, 0.0) + 0.12 * smoothstep(-0.02, 0.08, L.y)) + sky_up;
 +    // snow off snowy ground; dust off bare ground (wet and darker in rain)
 +    var grains = mix(vec3f(0.30, 0.27, 0.23), vec3f(0.82, 0.84, 0.86), clamp(frame.weather.y, 0.0, 1.0));
 +    if (frame.style.z != 0u) { grains *= 0.6; }
-+    o.colour = apply_haze(frame, grains * lit * frame.moss.w, dir, dist);
++    // Grains in the air send most of the light on the way it was going: they shine towards a light.
++    let ahead = 1.0 + 2.2 * pow(max(dot(dir, L), 0.0), 6.0);
++    // a small cloud of snow grains, lit as the snow it was kicked up from: the sun on it as on level
++    // snow, a little more on its sunward side, the sky's light from above; with the ground's gain
++    // (forestLight.groundEV)
++    let sun = E / PI * (0.8 * max(L.y, 0.0) + 0.12 * smoothstep(-0.02, 0.08, L.y));
++    var bright = sun * ahead + sky_up;
++    var shade = bright;
++    // In direct sun a puff has a side in the light, brighter than the snow below it, and one that
++    // only the sky lights. Not by the moon or in flat light: there it never outshines the snow.
++    var form = smoothstep(0.75 * PUFF, 1.5 * PUFF, size) * smoothstep(0.15, 0.9, E.g) * smoothstep(-0.01, 0.04, L.y);
++    if (LIVE_LIGHT && frame.sky_sun.w > 0.0) { form = 0.0; }
++    if (form > 0.0) {
++        let grey = vec3f(0.2126, 0.7152, 0.0722);
++        let snow = E / PI * (0.14 + 0.86 * max(L.y, 0.0)) + sky_up;
++        let hi = 1.3 * (E / PI * (0.14 + 0.86 * max(L.y, 0.0)) * (0.55 + 0.45 * ahead) + sky_up);
++        let hue = mix(snow / max(dot(snow, grey), 1e-5), sky_up / max(dot(sky_up, grey), 1e-5), 0.45);
++        let lo = hue * (0.6 * dot(snow, grey)) * (0.8 + 0.2 * ahead);
++        bright = mix(bright, hi, form);
++        shade = mix(shade, lo, form);
++        let way = normalize(L + vec3f(0.0, 0.6, 0.0));
++        o.axis = vec3f(dot(way, frame.cam_right.xyz), dot(way, frame.cam_up.xyz), -dot(way, frame.cam_fwd.xyz));
++    }
++    for (var k = 0u; k < lamps.count.x; k++) {
++        let lit = lamp_light(lamps.lamp[k], pt.p.xyz);
++        let glow = lamp_eased(lit.e * 0.5 * (1.0 + 2.2 * pow(max(dot(dir, lit.to), 0.0), 6.0)), lamps.count) * (lit.beam / PI);
++        bright += glow;
++        shade += glow;
++    }
++    o.bright = apply_haze(frame, grains * bright * frame.moss.w, dir, dist);
++    o.shade = apply_haze(frame, grains * shade * frame.moss.w, dir, dist);
 +    return o;
 +}
 +
 +@fragment
 +fn fs(v: V) -> @location(0) vec4f {
 +    let r2 = dot(v.uv, v.uv);
-+    if (r2 >= 1.0 || v.info.z <= frame.cam_fwd.w) { discard; }
 +    let depth = textureLoad(depth_tex, vec2i(v.clip.xy), 0);
 +    let scene = select(1e9, frame.cam_fwd.w / max(depth, 1e-9), depth > 0.0);
-+    let soft = clamp((scene - v.info.z) / (v.info.y + 0.05), 0.0, 1.0);
-+    let near = clamp((v.info.z - 0.25) / 0.5, 0.0, 1.0);
-+    let a = clamp(v.info.x, 0.0, 1.0) * exp(-3.0 * r2) * (1.0 - r2) * soft * near;
++    var a = v.info.x * clamp((scene - v.info.z) / (v.info.y + 0.05), 0.0, 1.0);
++    var colour = v.bright;
++    if (v.info.w > 0.0) {
++        // (one drawn larger, close to the eye, is out of focus: its edge softens with its size)
++        let edge = 1.0 + 1.2 * max(v.info.w - 1.5, 0.0);
++        a *= clamp((v.info.w + 0.5) * (1.0 - sqrt(r2)) / edge, 0.0, 1.0);
++    } else {
++        if (r2 >= 1.0) { discard; }
++        a *= exp(-3.0 * r2) * (1.0 - r2);
++        // a ball of mist: how far this part of it faces the light
++        let face = dot(vec3f(v.uv, sqrt(1.0 - r2)), v.axis);
++        colour = mix(v.shade, v.bright, smoothstep(-0.55, 0.75, face));
++    }
 +    if (a <= 0.002) { discard; }
-+    return vec4f(v.colour * a, a);
++    return vec4f(colour * a, a);
 +}
 diff --git a/harness/src/shaders/live_precip.wgsl b/harness/src/shaders/live_precip.wgsl
 new file mode 100644
-index 0000000..238dfe9
+index 0000000..7a9b643
 --- /dev/null
 +++ b/harness/src/shaders/live_precip.wgsl
-@@ -0,0 +1,104 @@
+@@ -0,0 +1,109 @@
 +// Falling snow and rain round the eye in a live scene (live_scene.rs draw_points). Each particle
 +// falls through a box that follows the eye and wraps, so the field never runs out; flakes sway,
 +// drops streak along their fall; both slant with the wind. Lit and hazed as the scene, faded where
@@ -1880,6 +2217,7 @@ index 0000000..238dfe9
 +@group(0) @binding(0) var<uniform> frame: Frame;
 +@group(0) @binding(1) var<uniform> pr: Precip;
 +@group(0) @binding(2) var depth_tex: texture_depth_2d;
++@group(0) @binding(3) var<uniform> lamps: Lamps;
 +
 +struct V {
 +    @builtin(position) clip: vec4f,
@@ -1945,7 +2283,11 @@ index 0000000..238dfe9
 +    let L = frame.sun_dir.xyz;
 +    var sky_up = vec3f(0.13, 0.20, 0.36);
 +    if (LIVE_LIGHT && frame.live.w > 0.5) { sky_up *= sky_light_scale(frame); }
-+    let lit = sun_color(frame) / PI * 0.35 * smoothstep(-0.02, 0.08, L.y) + sky_up * select(1.2, 1.6, rain);
++    var lit = sun_color(frame) / PI * 0.35 * smoothstep(-0.02, 0.08, L.y) + sky_up * select(1.2, 1.6, rain);
++    for (var k = 0u; k < lamps.count.x; k++) {
++        let lamp = lamp_light(lamps.lamp[k], world);
++        lit += lamp_eased(lamp.e * 0.4 * (1.0 + 2.2 * pow(max(dot(dir, lamp.to), 0.0), 6.0)), lamps.count) * (lamp.beam / PI);
++    }
 +    let albedo = select(vec3f(0.85, 0.87, 0.9), vec3f(0.55, 0.6, 0.66), rain);
 +    o.colour = apply_haze(frame, albedo * lit * frame.moss.w, dir, dist);
 +    return o;
@@ -2002,8 +2344,175 @@ index 0000000..f369540
 +    let q = live.shadow * vec4f(world - live.centre.xyz, 1.0);
 +    return vec4f(q.xy, clamp(q.z, 0.0, 1.0), 1.0);
 +}
+diff --git a/harness/src/shaders/live_stars.wgsl b/harness/src/shaders/live_stars.wgsl
+new file mode 100644
+index 0000000..afbd9a5
+--- /dev/null
++++ b/harness/src/shaders/live_stars.wgsl
+@@ -0,0 +1,69 @@
++// The page's stars (`sky-stars-v1`, live_scene.rs `set_stars`): small round points of steady size on
++// the picture, added to the sky's light where nothing else was drawn.
++
++struct Star {
++    p: vec4f,   // xyz unit direction (the harness's world), w brightness 0-1
++    q: vec4f,   // x warmth 0 blue-white, 0.5 white, 1 orange
++}
++
++@group(0) @binding(0) var<uniform> frame: Frame;
++@group(0) @binding(1) var<storage, read> stars: array<Star>;
++@group(0) @binding(2) var depth_tex: texture_depth_2d;
++@group(0) @binding(3) var<uniform> sky: vec4f; // x the brightest star's light tonight
++
++struct V {
++    @builtin(position) clip: vec4f,
++    @location(0) at: vec2f,                         // pixels from the star's middle
++    @location(1) @interpolate(flat) radius: f32,    // pixels
++    @location(2) @interpolate(flat) colour: vec3f,
++}
++
++@vertex
++fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> V {
++    let star = stars[ii];
++    let d = star.p.xyz;
++    // the page has already eased the sky's range for a screen: no second law here, only a floor, so
++    // that the faintest star it lists still shows
++    let bright = star.p.w;
++    let light = 0.074 + 0.926 * bright;
++    let corner = vec2f(f32(vi & 1u) * 2.0 - 1.0, f32(vi >> 1u) * 2.0 - 1.0);
++    var o: V;
++    o.clip = vec4f(2.0, 2.0, 2.0, 1.0);
++    o.at = vec2f(0.0);
++    o.radius = 0.0;
++    o.colour = vec3f(0.0);
++    if (dot(d, frame.cam_fwd.xyz) <= 0.0 || d.y <= 0.0) { return o; }
++    // the air: what the haze leaves of it, through more air the lower it stands
++    var share = exp(-frame.weather.z * 1500.0 / max(d.y, 0.02)) * smoothstep(0.0, 0.06, d.y);
++    // cloud: all of the sky thinned, and the painted banks (common.wgsl sky_color) hide what is behind
++    let cover = clamp(frame.weather.x, 0.0, 1.0);
++    if (cover > 0.0) {
++        let n = cloud_fbm(d.xz / (d.y + 0.06) * 0.55 * 1.3);
++        let bank = smoothstep(0.52, 0.72, n) * smoothstep(0.0, 0.12, d.y);
++        share *= (1.0 - cover) * (1.0 - cover) * (1.0 - bank * smoothstep(0.0, 0.3, cover));
++    }
++    // none on the moon's disc or beside it
++    if (frame.sky_sun.w > 0.0) { share *= 1.0 - smoothstep(0.99939, 0.99985, dot(d, frame.sun_dir.xyz)); }
++    if (bright <= 0.0 || share * light <= 0.002) { return o; }
++    let scale = max(frame.size.y / 1080.0, 0.75);
++    o.radius = 0.5 * mix(1.2, 2.5, sqrt(bright)) * scale;
++    let reach = o.radius + 1.0;
++    o.at = corner * reach;
++    let clip = frame.view_proj * vec4f(d * 1000.0, 1.0);
++    o.clip = vec4f(clip.xy + corner * vec2f(1.0, 1.0) * reach * 2.0 * frame.size.zw * clip.w, clip.zw);
++    let cool = vec3f(0.80, 0.90, 1.18);
++    let warm = vec3f(1.25, 0.95, 0.60);
++    let w = clamp(star.q.x, 0.0, 1.0);
++    let tint = select(mix(vec3f(1.0), warm, w * 2.0 - 1.0), mix(cool, vec3f(1.0), w * 2.0), w < 0.5);
++    o.colour = tint * (light * share * sky.x);
++    return o;
++}
++
++@fragment
++fn fs(v: V) -> @location(0) vec4f {
++    if (textureLoad(depth_tex, vec2i(v.clip.xy), 0) > 0.0) { discard; }
++    // soft over a pixel either side of its edge, so it does not crawl as the view turns
++    let a = 1.0 - smoothstep(v.radius - 0.75, v.radius + 0.75, length(v.at));
++    if (a <= 0.0) { discard; }
++    return vec4f(v.colour * a, 0.0);
++}
+diff --git a/harness/src/techniques/forest/horizon.rs b/harness/src/techniques/forest/horizon.rs
+new file mode 100644
+index 0000000..7014241
+--- /dev/null
++++ b/harness/src/techniques/forest/horizon.rs
+@@ -0,0 +1,86 @@
++//! What the ground hides from a live scene's camera. Marching costs by the tree handed to the
++//! rasteriser, seen or not, and on a mountain most of a far forest stands behind a ridge. Each frame
++//! the ground's skyline is walked outwards from the eye once for every few columns of the picture;
++//! a tree whose top stays under the skyline nearer than itself is not drawn.
++//!
++//! Every step errs towards drawing: the lowest height of a ground cell, less a margin, and the
++//! lowest skyline of the columns a crown touches.
++use crate::gpu::FrameInfo;
++use crate::pack::Terrain;
++use glam::Vec3;
++
++const STEP: f32 = 32.0;
++const COLUMNS: usize = 256;
++const RINGS: usize = 72;
++const NEAREST: f32 = 24.0;
++const RINGS_PER_DOUBLING: f32 = 8.0;
++const MARGIN: f32 = 2.0;
++
++pub(super) struct Horizon {
++    /// the lowest of each ground cell's corners
++    low: Vec<f32>,
++    n: usize,
++    half: f32,
++    eye: Vec3,
++    forward: [f32; 2],
++    right: [f32; 2],
++    /// half the width the columns span, as a tangent
++    span: f32,
++    /// the steepest ground so far, for each column and ring
++    skyline: Vec<f32>,
++}
++
++impl Horizon {
++    pub fn new(terrain: &Terrain) -> Self {
++        let n = ((2.0 * terrain.half / STEP).ceil() as usize).max(1);
++        let side = n + 1;
++        let at = |k: usize| (k as f32 * STEP - terrain.half).min(terrain.half);
++        let heights: Vec<f32> = (0..side * side).map(|k| terrain.height_at(at(k % side), at(k / side))).collect();
++        let low = (0..n * n)
++            .map(|k| {
++                let a = (k / n) * side + k % n;
++                heights[a].min(heights[a + 1]).min(heights[a + side]).min(heights[a + side + 1])
++            })
++            .collect();
++        Self { low, n, half: terrain.half, eye: Vec3::ZERO, forward: [0.0; 2], right: [0.0; 2], span: 1.0, skyline: vec![f32::MIN; COLUMNS * RINGS] }
++    }
++
++    pub fn look(&mut self, frame: &FrameInfo) {
++        self.eye = frame.cam.pos;
++        let flat = frame.fwd.x.hypot(frame.fwd.z).max(1e-3);
++        self.forward = [frame.fwd.x / flat, frame.fwd.z / flat];
++        self.right = [-self.forward[1], self.forward[0]];
++        self.span = (1.6 * frame.tan_half_fov * frame.aspect).min(6.0);
++        for column in 0..COLUMNS {
++            let x = self.span * ((column as f32 + 0.5) / COLUMNS as f32 * 2.0 - 1.0);
++            let along = [self.forward[0] + self.right[0] * x, self.forward[1] + self.right[1] * x];
++            let mut steepest = f32::MIN;
++            for ring in 0..RINGS {
++                let w = NEAREST * (ring as f32 / RINGS_PER_DOUBLING).exp2();
++                let u = (self.eye.x + along[0] * w + self.half) / STEP;
++                let v = (self.eye.z + along[1] * w + self.half) / STEP;
++                if u >= 0.0 && v >= 0.0 && (u as usize) < self.n && (v as usize) < self.n {
++                    steepest = steepest.max((self.low[v as usize * self.n + u as usize] - MARGIN - self.eye.y) / w);
++                }
++                self.skyline[column * RINGS + ring] = steepest;
++            }
++        }
++    }
++
++    /// Is everything within `reach` metres of `p` sideways, and no higher than it, behind the ground?
++    pub fn hides(&self, p: Vec3, reach: f32) -> bool {
++        let (dx, dz) = (p.x - self.eye.x, p.z - self.eye.z);
++        let w = dx * self.forward[0] + dz * self.forward[1];
++        let near = w - reach;
++        if near <= NEAREST * 2.0 { return false; }
++        let side = dx * self.right[0] + dz * self.right[1];
++        let column = |s: f32, w: f32| (s / w / self.span + 1.0) * 0.5 * COLUMNS as f32 - 0.5;
++        let (a, b) = (column(side - reach, if side < reach { near } else { w + reach }), column(side + reach, if side > -reach { near } else { w + reach }));
++        if !(a >= 0.0 && b < (COLUMNS - 1) as f32) { return false; }
++        // (the last ring wholly nearer than the near side; the skyline beyond the last one stays)
++        let ring = (((near / NEAREST).log2() * RINGS_PER_DOUBLING) as usize).min(RINGS - 1);
++        let up = p.y - self.eye.y;
++        let slope = up / if up > 0.0 { near } else { w + reach };
++        (a as usize..=b as usize + 1).all(|c| self.skyline[c * RINGS + ring] > slope)
++    }
++}
 diff --git a/harness/src/techniques/forest/light.wgsl b/harness/src/techniques/forest/light.wgsl
-index 3b70f89..344d3bf 100644
+index 3b70f89..952d0a1 100644
 --- a/harness/src/techniques/forest/light.wgsl
 +++ b/harness/src/techniques/forest/light.wgsl
 @@ -247,7 +247,7 @@ fn fs(@builtin(position) fc: vec4f) -> Lit {
@@ -2036,6 +2545,15 @@ index 3b70f89..344d3bf 100644
          }
          let ndl = dot(n, L);
          let inside = r2 < frame.params.z * frame.params.z * 1.02;
+@@ -294,7 +308,7 @@ fn fs(@builtin(position) fc: vec4f) -> Lit {
+                     if (w_trace > 0.0) {
+                         // (main.rgen: off the surface on the sun's side, by what the distance allows)
+                         let so = world + n * (min(0.003, t * 2e-3) + t * 1.5e-4 + 1.5e-5);
+-                        s_trace = trace_grid(so);
++                        if (LIVE_LIGHT && fu.thin.w > 0.5) { s_trace = live_trace(so, t, 1.0); } else { s_trace = trace_grid(so); }
+                     }
+                     if (!TRACE_ONLY && travel > 0.0) {
+                         s_canopy = ff.ground_sun;
 @@ -310,10 +324,15 @@ fn fs(@builtin(position) fc: vec4f) -> Lit {
          if (inside && estimate > 0.0) {
              sun = mix(sun, select(0.0, 1.0 - 0.92 * cover, ndl > 0.0), estimate);
@@ -2066,7 +2584,15 @@ index 3b70f89..344d3bf 100644
              crown_col = canopy * (sky_up + E / PI * (0.23 + 0.77 * max(ndl, 0.0)));
          }
          if (frame.counters.w == 0u) {
-@@ -357,6 +378,10 @@ fn fs(@builtin(position) fc: vec4f) -> Lit {
+@@ -352,11 +373,18 @@ fn fs(@builtin(position) fc: vec4f) -> Lit {
+             out.colour = vec4f(debug_view(frame, n, alb, ao, sh, col), 1.0);
+         } else {
+             out.colour = vec4f(apply_haze(frame, col, d, t), alpha);
++            if (LIVE_LIGHT && lamps.count.x > 0u) {
++                out.colour += vec4f(lamps_on(world, n, alb, vec3f(0.0), t) * (frame.moss.w * mark_ao * (1.0 - crown_share)), 0.0);
++            }
+         }
+         if (frame.counters.w == 1u) { out.colour = vec4f(0.45, 0.45, 0.45, 1.0); }
          return out;
      }
  
@@ -2077,7 +2603,16 @@ index 3b70f89..344d3bf 100644
      let a = textureLoad(g0, px, 0);
      let nb = textureLoad(g1, px, 0);
      let vb = textureLoad(g2, px, 0);
-@@ -413,6 +438,7 @@ fn fs(@builtin(position) fc: vec4f) -> Lit {
+@@ -394,7 +422,7 @@ fn fs(@builtin(position) fc: vec4f) -> Lit {
+                 // (main.rgen, an impostor hit: a little towards the sun)
+                 so = world + L * (0.05 + t * 2e-4);
+             }
+-            s_trace = trace_grid(so);
++            if (LIVE_LIGHT && fu.thin.w > 0.5) { s_trace = live_trace(so, t, LIVE_OWN); } else { s_trace = trace_grid(so); }
+         }
+         if (!TRACE_ONLY && travel > 0.0) {
+             s_canopy = far_forest(world, vec3f(0.0, 1.0, 0.0), -d, 1.0).crown_lit;
+@@ -413,6 +441,7 @@ fn fs(@builtin(position) fc: vec4f) -> Lit {
          }
          sun = mix(s_canopy, s_trace, w_trace);
      }
@@ -2085,7 +2620,7 @@ index 3b70f89..344d3bf 100644
      if (estimate > 0.0 && wants_sun) {
          let sky_open = clamp(vb.x + 2.0 * (vb.z - 0.5), 0.0, 1.0);
          let exposure = select(0.24 + 0.55 * sky_open, 0.68, kind == KIND_MESH);
-@@ -421,12 +447,20 @@ fn fs(@builtin(position) fc: vec4f) -> Lit {
+@@ -421,12 +450,20 @@ fn fs(@builtin(position) fc: vec4f) -> Lit {
  
      if (kind == KIND_MESH) {
          // ---- main.rgen's light of a triangle hit (t5_near.wgsl's, with the shadow)
@@ -2110,7 +2645,7 @@ index 3b70f89..344d3bf 100644
          let ndl = dot(n, L);
          var sh = 0.0;
          if (ndl > 0.0 || leaf) { sh = sun; }
-@@ -448,7 +482,8 @@ fn fs(@builtin(position) fc: vec4f) -> Lit {
+@@ -448,12 +485,16 @@ fn fs(@builtin(position) fc: vec4f) -> Lit {
          }
          let sky_up = vec3f(0.13, 0.20, 0.36);
          let ground = vec3f(0.05, 0.06, 0.035);
@@ -2120,12 +2655,28 @@ index 3b70f89..344d3bf 100644
          if (frame.counters.w != 0u) {
              out.colour = vec4f(debug_view(frame, n, albedo, ao, sh, albedo / PI * E * max(ndl, 0.0) * sh + albedo * amb * ao), 1.0);
          } else {
+             let lit = foliage_light(frame, direct + albedo * amb * ao, select(0.0, 1.0, leaf), t);
+             out.colour = vec4f(apply_haze(frame, lit * frame.litter.w, d, t), 1.0);
++            if (LIVE_LIGHT && lamps.count.x > 0u) {
++                out.colour += vec4f(lamps_on(world, n, albedo * ao, select(vec3f(0.0), trans * 2.0, leaf), t) * frame.litter.w, 0.0);
++            }
+         }
+     } else {
+         // ---- an impostor texel (common.wgsl shade_plant, the desktop's)
+@@ -467,6 +508,7 @@ fn fs(@builtin(position) fc: vec4f) -> Lit {
+         look.species_class = info.frame.w;
+         look.trans = info.trans.rgb;
+         out.colour = vec4f(shade_plant(frame, tx, look, sun, d, t), 1.0);
++        if (LIVE_LIGHT && lamps.count.x > 0u && frame.counters.w == 0u) { out.colour += vec4f(lamps_on_plant(world, tx, look, d, t), 0.0); }
+     }
+     // debug view 1: what the pixel is (the desktop's LOD view's colours) ; 21: which band drew it
+     if (frame.counters.w == 1u) { out.colour = vec4f(select(vec3f(0.95, 0.22, 0.20), vec3f(0.20, 0.85, 0.25), kind == KIND_MESH), 1.0); }
 diff --git a/harness/src/techniques/forest/live_light.wgsl b/harness/src/techniques/forest/live_light.wgsl
 new file mode 100644
-index 0000000..c10aebe
+index 0000000..1ca9851
 --- /dev/null
 +++ b/harness/src/techniques/forest/live_light.wgsl
-@@ -0,0 +1,248 @@
+@@ -0,0 +1,408 @@
 +// Technique "forest", the lighting pass's part for live scenes (live_scene.rs): the page's meshes
 +// (KIND_LIVE in the G-buffer), the sun shadow map of those meshes round the eye, and groomed
 +// snow. Every function here returns its input unchanged while `live.flags` is zero, which is how
@@ -2147,8 +2698,40 @@ index 0000000..c10aebe
 +@group(3) @binding(4) var live_compare: sampler_comparison;
 +@group(3) @binding(5) var marks_tex: texture_2d<f32>;
 +@group(3) @binding(6) var marks_sampler: sampler;
++@group(3) @binding(7) var<uniform> lamps: Lamps;
 +
 +const KIND_LIVE: u32 = 3u;
++
++// ---- the frame's lamps (shaders/live_lamps.wgsl)
++// On a matt surface, `through` the share a leaf lets past to its far side, hazed over the `t` metres
++// to the eye. No shadows: what a lamp near the eye shades is out of sight behind what it lights.
++fn lamps_on(world: vec3f, n: vec3f, albedo: vec3f, through: vec3f, t: f32) -> vec3f {
++    var light = vec3f(0.0);
++    for (var k = 0u; k < lamps.count.x; k++) {
++        let lit = lamp_light(lamps.lamp[k], world);
++        let facing = dot(n, lit.to);
++        light += lamp_eased(lit.e * abs(facing), lamps.count) * (lit.beam / PI) * select(through, albedo, facing > 0.0);
++    }
++    return light * exp(-frame.weather.z * t);
++}
++
++// On an impostor's texel: shade_plant's colour, snow and normal (common.wgsl; keep the two in step).
++fn lamps_on_plant(world: vec3f, tx: Texel, look: PlantLook, d: vec3f, t: f32) -> vec3f {
++    let solid = look.species_class > 1.5;
++    let foliage_only = look.species_class > 0.5 && !solid;
++    var leafiness = select(tx.vis.a, 1.0, foliage_only);
++    if (solid) { leafiness = 0.0; }
++    var albedo = tx.albedo_ao.rgb * tx.albedo_ao.rgb * tree_tint(look.seed, leafiness);
++    albedo = mix(albedo, dry_tint(albedo, look.dry), leafiness);
++    let n = select(tx.normal, -tx.normal, dot(tx.normal, d) > 0.0);
++    if (frame.live.x > 0.0) {
++        let snow = canopy_snow_share(frame, n.y);
++        albedo = mix(albedo, CANOPY_SNOW, snow);
++        leafiness *= 1.0 - snow;
++    }
++    let spread = clamp(tx.vis.y, 0.2, 1.0);
++    return lamps_on(world, n * spread, albedo * tx.albedo_ao.a, albedo * look.trans * leafiness, t) * frame.litter.w;
++}
 +// The share of the light on the snow below a live mesh that reaches its undersides (the snow's
 +// albedo, less the mesh's own shadow and what it hides of the ground): set so that a clear day's
 +// meshes are lit as they were by a fixed snow bounce, and they now follow the snow's light.
@@ -2336,7 +2919,7 @@ index 0000000..c10aebe
 +        sun = 1.0;
 +        if (shadows_on && w_trace > 0.0) {
 +            let so = world + n * (min(0.003, t * 2e-3) + t * 1.5e-4 + 1.5e-5);
-+            sun = mix(1.0, trace_grid(so), w_trace);
++            if (LIVE_LIGHT && fu.thin.w > 0.5) { sun = live_trace(so, t, 1.0); } else { sun = mix(1.0, trace_grid(so), w_trace); }
 +        }
 +        sun *= live_sun(world, n);
 +    }
@@ -2372,8 +2955,149 @@ index 0000000..c10aebe
 +    }
 +    // meshes take the ground's gain (forestLight.groundEV): they stand on it and match it
 +    col *= frame.moss.w;
-+    return vec4f(apply_haze(frame, col, d, t), alpha);
++    var seen = apply_haze(frame, col, d, t);
++    if (LIVE_LIGHT && lamps.count.x > 0u) { seen += lamps_on(world, n, albedo, vec3f(0.0), t) * frame.moss.w; }
++    return vec4f(seen, alpha);
 +}
++
++// ------------------------------------------------------------------ the sun's shadows, moving
++
++// A road view's ray meets every tree up to kilometres away, at full cost, for every pixel. A live
++// scene pays that on every frame, so here the same walk over the same cells
++//  - leaves the ground out: under a hill a ray meets no tree, and it jumps ahead by what its depth
++//    allows (the picture is the same; with a low sun this was most of the cost);
++//  - meets single trees over the ray's first kilometre, and over less of it for pixels far from the
++//    eye. The rest of the ray is dimmed by the stands it passes through instead (`stand_vis`): so
++//    far from the tree that casts it, the sun's disc has blurred a shadow over metres anyway.
++//    Where crowns are a few pixels wide even the first trees count as a stand, and a crown's own
++//    shade as its mean (`own`); pixels change over one by one, so there is no line on the hill.
++const LIVE_WHOLE: f32 = 250.0; // metres from the eye: nearer than this, single trees over LIVE_LONG
++const LIVE_SHORT: f32 = 600.0; // from here on, single trees over the first LIVE_TREES metres
++const LIVE_LONG: f32 = 1000.0;
++const LIVE_TREES: f32 = 100.0;
++const LIVE_FADE: f32 = 700.0; // from here to LIVE_GONE single trees give way to the stand altogether
++const LIVE_GONE: f32 = 1100.0;
++const LIVE_OWN: f32 = 0.8; // the sun a crown's lit side keeps under its own branches
++const LIVE_STAND: f32 = 32.0; // the stand's cells (`stand_cells` in tz_forest.rs)
++const LIVE_EXTINCTION: f32 = 0.8;
++
++// `own`: the share of the sun a surface keeps under its own branches, where they are not traced.
++fn live_trace(o: vec3f, eye: f32, own: f32) -> f32 {
++    // (under full cloud there is no direct light for a shadow to take away)
++    if (all(sun_color(frame) <= vec3f(1e-6))) { return 1.0; }
++    let L = frame.sun_dir.xyz;
++    let n0 = f32(P.level_n[0].x);
++    let gmin = P.grid.xy;
++    let gmax = gmin + vec2f(n0 * P.grid.z);
++    var dxz = L.xz;
++    dxz = select(dxz, vec2f(1e-9), abs(dxz) < vec2f(1e-9));
++    let inv = 1.0 / dxz;
++    let ga = (gmin - o.xz) * inv;
++    let gb = (gmax - o.xz) * inv;
++    var t = max(max(min(ga.x, gb.x), min(ga.y, gb.y)), 0.0);
++    let t_all = min(min(min(max(ga.x, gb.x), max(ga.y, gb.y)), P.opt.z), (P.grid.w - o.y) / L.y);
++    let t_end = min(t_all, LIVE_LONG * pow(LIVE_TREES / LIVE_LONG, smoothstep(LIVE_WHOLE, LIVE_SHORT, eye)));
++    // (how soon a ray can come out of a slope of 45 degrees)
++    let rise = 1.0 / (L.y + length(L.xz));
++    if (eye > LIVE_FADE && rand(3u, 27u) < smoothstep(LIVE_FADE, LIVE_GONE, eye)) {
++        return own * stand_vis(o, t, t_all, rise);
++    }
++    let top = P.dims.x - 1u;
++    var level = 0u;
++    var vis = 1.0;
++    let eps = 1e-3;
++    for (var it = 0; it < 4096; it++) {
++        if (t >= t_end || vis <= 0.0) { break; }
++        let size = P.grid.z * f32(1u << (2u * level));
++        let n = P.level_n[level / 4u][level % 4u];
++        let q = (o.xz + dxz * (t + eps) - gmin) / size;
++        let c = vec2u(clamp(vec2i(floor(q)), vec2i(0), vec2i(i32(n) - 1)));
++        let lo = gmin + vec2f(c) * size;
++        let edge = select(lo, lo + vec2f(size), dxz > vec2f(0.0));
++        let te = (edge - o.xz) * inv;
++        let t_exit = max(min(te.x, te.y), t + eps);
++        let ci = c.y * n + c.x;
++        let y = o.y + L.y * t;
++        if (y > cell_hmax[P.level_off[level / 4u][level % 4u] + ci]) {
++            t = t_exit;
++            if (level < top) { level += 1u; }
++            continue;
++        }
++        if (level > 0u) {
++            level -= 1u;
++            continue;
++        }
++        // (a ray starts above the ground, and is not under it in the first few cells)
++        var deep = 0.0;
++        if (t > 24.0) { deep = ground_height(o.xz + L.xz * t) - y; }
++        if (deep > 3.0) {
++            t = max(t_exit, t + deep * rise);
++            level = min(1u, top);
++            continue;
++        }
++        let first = cell_start[ci];
++        let last = cell_start[ci + 1u];
++        let h0 = cell_hmax[ci];
++        for (var k = first; k < last; k++) {
++            let item = cell_items[k];
++            if (y - 0.01 > h0 - f32(item >> 24u) * 0.25) { continue; }
++            vis *= tree_vis(item & 0xFFFFFFu, o, t, t_exit);
++            if (vis <= 0.0) { break; }
++        }
++        t = t_exit;
++    }
++    if (vis > 0.01 && t_end < t_all) { vis *= stand_vis(o, max(t, t_end), t_all, rise); }
++    return vis;
++}
++
++// What the stands between t0 and t1 leave of the sun: crowns as cones of their cell's mean height,
++// as wide together as the cell's own are. The point looked up is moved by up to half a cell from
++// pixel to pixel and frame to frame, so a cell's edge never shows.
++fn stand_vis(o: vec3f, t0: f32, t1: f32, rise: f32) -> f32 {
++    let L = frame.sun_dir.xyz;
++    let n = P.level_n[0].y;
++    let base = u32(P.opt.w);
++    let spread = (vec2f(rand(7u, 21u), rand(11u, 23u)) - 0.5) * LIVE_STAND;
++    let stride = LIVE_STAND * 0.75;
++    let across = length(L.xz);
++    // (and how soon such a slope can come up to the ray)
++    let fall = 1.0 / max(across - L.y, 0.1);
++    var t = t0 + stride * rand(5u, 25u);
++    var dim = 0.0;
++    for (var it = 0; it < 96; it++) {
++        if (t >= t1 || dim > 5.0) { break; }
++        let p = o + L * t;
++        let z = p.y - ground_height(p.xz);
++        var ahead = stride;
++        if (z < 0.0) {
++            ahead = max(ahead, -z * rise);
++        } else {
++            let c = vec2i(floor((p.xz + spread - P.grid.xy) / LIVE_STAND));
++            if (all(c >= vec2i(0)) && all(c < vec2i(i32(n)))) {
++                let k = base + 2u * (u32(c.y) * n + u32(c.x));
++                let height = cell_hmax[k + 1u];
++                if (z < height) { dim += cell_hmax[k] * (1.0 - z / height); }
++            }
++            // (above the tallest of trees, the ground has to come up to the ray first)
++            ahead = max(ahead, (z - 60.0) * fall);
++        }
++        t += ahead;
++    }
++    return exp(-LIVE_EXTINCTION * dim * stride * across);
++}
+diff --git a/harness/src/techniques/forest/march.wgsl b/harness/src/techniques/forest/march.wgsl
+index f654a79..36b242f 100644
+--- a/harness/src/techniques/forest/march.wgsl
++++ b/harness/src/techniques/forest/march.wgsl
+@@ -255,7 +255,7 @@ fn march_frame(info: VariantInfo, m: Ctx, cell: vec2f, o: vec3f, d: vec3f, t0: f
+             var hi = t;
+             // In transit, small crowns only need a subpixel hit. Preserve
+             // six refinements for close foliage and every settled sample.
+-            let refinements = select(6, 3, fu.jit.w > 0.5 && m.march_lod >= 2.0);
++            let refinements = select(6, 3, (fu.jit.w > 0.5 || (LIVE_LIGHT && fu.thin.w > 0.5)) && m.march_lod >= 2.0);
+             for (var k = 0; k < refinements; k++) {
+                 let mid = 0.5 * (lo + hi);
+                 let sample_cov = crossing(m, cell, A + B * mid);
 diff --git a/harness/src/techniques/near/temporal.wgsl b/harness/src/techniques/near/temporal.wgsl
 index 514d112..dde7f98 100644
 --- a/harness/src/techniques/near/temporal.wgsl
@@ -2399,22 +3123,258 @@ index 514d112..dde7f98 100644
          var matched = false;
          for (var k = 0; k < 4; k++) {
 diff --git a/harness/src/techniques/tz_forest.rs b/harness/src/techniques/tz_forest.rs
-index 361f941..9a3d5ef 100644
+index 361f941..b43f079 100644
 --- a/harness/src/techniques/tz_forest.rs
 +++ b/harness/src/techniques/tz_forest.rs
-@@ -1060,9 +1060,9 @@ impl Forest {
+@@ -21,8 +21,11 @@
+ mod near_data;
+ #[path = "forest/near.rs"]
+ mod near;
++#[path = "forest/horizon.rs"]
++mod horizon;
+ #[path = "forest/live.rs"]
+ mod live;
++use horizon::Horizon;
+ use live::LiveGrid;
+ 
+ use super::t5_canopy::{axis, build_height, f32s, generated_crowns, parse_tables, texture, u32_at, upload_rgba16, CanopyU, GOLIT};
+@@ -35,6 +38,7 @@ use crate::gpu::{Ctx, FrameInfo, DEPTH_FORMAT, HDR_FORMAT};
+ use crate::pack::{variant_of, KIND_TREE};
+ use bytemuck::{Pod, Zeroable};
+ use glam::Vec3;
++use std::cell::RefCell;
+ 
+ pub const ENTRY: Entry = Entry {
+     name: "forest",
+@@ -156,6 +160,21 @@ fn pack_yaw_scale(yaw: f32, scale: f32) -> u32 {
+ 
+ use crate::now;
+ 
++/// tm_march.rs's table of what each impostor frame covers, read from the atlas files once: it is the
++/// same for every scene, and decoding it again took a third of a change of scene.
++fn frame_bounds(world: &World) -> (Vec<f32>, Vec<u32>, u32) {
++    type Bounds = (Vec<f32>, Vec<u32>, u32);
++    thread_local!(static KEPT: RefCell<Option<(Vec<(usize, usize)>, Bounds)>> = const { RefCell::new(None) });
++    let files: Vec<(usize, usize)> = world.atlas_files.iter().map(|f| (f.as_ptr() as usize, f.len())).collect();
++    KEPT.with(|kept| {
++        let mut kept = kept.borrow_mut();
++        match &*kept {
++            Some((of, bounds)) if *of == files => bounds.clone(),
++            _ => kept.insert((files, super::tm_march::frame_bounds(world))).1.clone(),
++        }
++    })
++}
++
+ // ------------------------------------------------------------------------------- the march's plants
+ 
+ /// A square of ground and its plants (tm_march.rs's quadtree): one run of the instance buffer,
+@@ -194,6 +213,8 @@ struct Draw {
+ 
+ struct Quadtree {
+     levels: Vec<Vec<Node>>,
++    /// the angle a pixel covered when the nodes' reaches were worked out
++    pixel_angle: f32,
+ }
+ 
+ impl Quadtree {
+@@ -212,7 +233,9 @@ impl Quadtree {
+                 f32::MAX
+             }
+         };
+-        Self::build(world, reach_of)
++        let (mut tree, inst, plants) = Self::build(world, reach_of);
++        tree.pixel_angle = pixel_angle;
++        (tree, inst, plants)
+     }
+ 
+     /// The plants sorted into cells: the instance records in that order, and each one's number in
+@@ -295,7 +318,7 @@ impl Quadtree {
+                 .collect();
+             levels.push(up);
+         }
+-        (Quadtree { levels }, inst, plant)
++        (Quadtree { levels, pixel_angle: 0.0 }, inst, plant)
+     }
+ 
+     /// The runs of plants the march may draw this frame, nearest first.
+@@ -312,7 +335,9 @@ impl Quadtree {
+         }
+         let cam = frame.cam.pos;
+         let near = (n.lo - cam).max(cam - n.hi).max(Vec3::ZERO).length();
+-        if near > n.reach {
++        // a longer lens than the nodes were sorted for (a live scene's) sees a crown larger than the
++        // handover size further off; a shorter one leaves the surplus to `compact`
++        if near > n.reach * (self.pixel_angle / frame.pixel_angle).max(1.0) {
+             return;
+         }
+         let size = CELL * (1u32 << level) as f32;
+@@ -630,6 +655,16 @@ impl ForestBuffers {
+         (march_bind, light_binds)
+     }
+ 
++    /// The cells' tops and, in a live scene, the stands after them (`stand_cells`).
++    fn tops(ctx: &Ctx, params: &mut Params, inst: &[Instance], world: &World, g: &Grid) -> Vec<f32> {
++        let mut tops = g.hmax.clone();
++        if ctx.live_shadows && g.levels > 1 {
++            params.opt[3] = tops.len() as f32;
++            tops.extend(stand_cells(inst, world, g));
++        }
++        tops
++    }
++
+     fn grid_params(params: &mut Params, g: &Grid) {
+         params.grid = [g.min[0], g.min[1], g.cell, g.top];
+         params.dims[0] = g.levels;
+@@ -640,7 +675,7 @@ impl ForestBuffers {
+         }
+     }
+ 
+-    fn upload(&mut self, ctx: &Ctx, inst: &[Instance], g: &Grid, old: Option<&LiveGrid>) {
++    fn upload(&mut self, ctx: &Ctx, world: &World, inst: &[Instance], g: &Grid, old: Option<&LiveGrid>) {
+         // Growing a single storage buffer only changes its bind group. A
+         // smaller replacement uses the original allocation and updated counts.
+         // Keep matching prefixes and suffixes on the device. Four-byte
+@@ -673,13 +708,40 @@ impl ForestBuffers {
+             old.map(|o| bytemuck::cast_slice(&o.grid.start)));
+         write(&mut self.cell_items, "forest grid tree references", bytemuck::cast_slice(&g.items),
+             old.map(|o| bytemuck::cast_slice(&o.grid.items)));
+-        write(&mut self.cell_hmax, "forest grid cell tops", bytemuck::cast_slice(&g.hmax),
++        let tops = Self::tops(ctx, &mut self.params, inst, world, g);
++        write(&mut self.cell_hmax, "forest grid cell tops", bytemuck::cast_slice(&tops),
+             old.map(|o| bytemuck::cast_slice(&o.grid.hmax)));
+         Self::grid_params(&mut self.params, g);
+         ctx.queue.write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&self.params));
+     }
+ }
+ 
++/// The forest as the far end of a live scene's shadow ray meets it: for every 4 x 4 cells of the
++/// grid, the width of the crowns standing there over the cell's ground (so a level ray at their feet
++/// is stopped this often a metre), and their height, the wider counting for more.
++fn stand_cells(inst: &[Instance], world: &World, g: &Grid) -> Vec<f32> {
++    let n = g.level_n[1] as usize;
++    let size = g.cell * 4.0;
++    let mut cells = vec![0f32; n * n * 2];
++    let boxes = plant_boxes(inst, world.variants);
++    for (i, p) in inst.iter().enumerate() {
++        if world.variants[variant_of(p.data)].kind != KIND_TREE { continue; }
++        let (a, b) = boxes.get(i);
++        let width = 0.5 * ((b[0] - a[0]) + (b[2] - a[2]));
++        let at = |v: f32, o: f32| (((v - o) / size).max(0.0) as usize).min(n - 1);
++        let k = 2 * (at(p.pos[2], g.min[1]) * n + at(p.pos[0], g.min[0]));
++        cells[k] += width;
++        cells[k + 1] += width * (b[1] - p.pos[1]);
++    }
++    for c in cells.chunks_exact_mut(2) {
++        if c[0] > 0.0 {
++            c[1] = (c[1] / c[0]).max(0.1);
++            c[0] /= size * size;
++        }
++    }
++    cells
++}
++
+ pub struct Forest {
+     buffers: ForestBuffers,
+     refreshes: u32,
+@@ -705,6 +767,8 @@ pub struct Forest {
+     march_bind: wgpu::BindGroup,
+     depth_copy: wgpu::Texture,
+     draws: Vec<Draw>,
++    /// a live scene's: what the ground hides
++    horizon: Option<Horizon>,
+     // the far field
+     far: Far,
+     far_gbuf: wgpu::RenderPipeline,
+@@ -771,6 +835,11 @@ impl Forest {
+                         let hand = self.fu.hand[0] * (1.0 + self.fu.hand[1] * (2.0 * r - 1.0));
+                         if min_d * frame.pixel_angle * hand > 2.001 * v.frame_half[0] * extent { continue; }
+                     }
++                    if let Some(horizon) = &self.horizon {
++                        // (upright: its width counts sideways only, its height is the tree's own)
++                        let (reach, top) = if i < up.len() { (v.radius * width, v.bmax.y * scale) } else { (offset + v.radius * extent, offset + v.radius * extent) };
++                        if horizon.hides(base + Vec3::new(0.0, top, 0.0), reach) { continue; }
++                    }
+                     let pad = d * frame.pixel_angle * 2.0;
+                     if !frame.sphere_visible(base, offset + v.radius * extent + pad) { continue; }
+                 }
+@@ -839,12 +908,12 @@ impl Forest {
+         ForestBuffers::grid_params(&mut params, &g);
+         let cell_start = ctx.buffer_with("forest grid cell starts", storage, bytemuck::cast_slice(&g.start));
+         let cell_items = ctx.buffer_with("forest grid tree references", storage, bytemuck::cast_slice(&g.items));
+-        let cell_hmax = ctx.buffer_with("forest grid cell tops", storage, bytemuck::cast_slice(&g.hmax));
++        let cell_hmax = ctx.buffer_with("forest grid cell tops", storage, bytemuck::cast_slice(&ForestBuffers::tops(ctx, &mut params, &inst, world, &g)));
+         let live = LiveGrid::retain(inst, g);
+ 
+         // ---- per variant
+         let fu_buf = d.create_buffer(&wgpu::BufferDescriptor { label: Some("forest uniform"), size: std::mem::size_of::<ForestU>() as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+-        let (rows, first_row, row_count) = super::tm_march::frame_bounds(world);
++        let (rows, first_row, row_count) = frame_bounds(world);
+         // (the meshes are loaded before the variant table: it carries their species numbers)
+         let shared = include_str!("forest/shared.wgsl");
+         let info_tmp = ctx.buffer_with("forest variants", wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, &[0u8; MAX_VARIANTS * std::mem::size_of::<VariantInfo>()]);
+@@ -1021,7 +1090,7 @@ impl Forest {
+             })
+             .collect();
+         params.terr = [terrain.half, LUT_STEP, n as f32, lut_n as f32];
+-        params.opt = [cfg.fade, terrain.heights.iter().zip(&terrain.depth).map(|(h, w)| h + w).fold(f32::MIN, f32::max) + 1.0, 1e4, 0.0];
++        params.opt = [cfg.fade, terrain.heights.iter().zip(&terrain.depth).map(|(h, w)| h + w).fold(f32::MIN, f32::max) + 1.0, 1e4, params.opt[3]];
+         let params_buf = ctx.buffer_with("forest shadow params", wgpu::BufferUsages::UNIFORM, bytemuck::bytes_of(&params));
+         let terr_xs = ctx.buffer_with("forest terrain coordinates", storage, bytemuck::cast_slice(&terrain.xs));
+         let terr_lut = ctx.buffer_with("forest terrain index table", storage, bytemuck::cast_slice(&lut));
+@@ -1060,9 +1129,9 @@ impl Forest {
              include_str!("t5_canopy_common.wgsl"),
              include_str!("canopy_go.wgsl"),
              include_str!("forest/light.wgsl").replace("const OPT_NS: u32 = 16u;", &format!("const OPT_NS: u32 = {}u;", cfg.ns))
 -        );
-+        ) + include_str!("forest/live_light.wgsl");
++        ) + include_str!("../shaders/live_lamps.wgsl") + include_str!("forest/live_light.wgsl");
          let light_module = ctx.shader("forest light", &light_src);
 -        let light_pl = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("forest light"), bind_group_layouts: &[Some(&l0), Some(&l1), Some(&l2)], immediate_size: 0 });
 +        let light_pl = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("forest light"), bind_group_layouts: &[Some(&l0), Some(&l1), Some(&l2), Some(&ctx.live.light_layout)], immediate_size: 0 });
          let light = d.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
              label: Some("forest light"),
              layout: Some(&light_pl),
-@@ -1193,6 +1193,7 @@ impl Technique for Forest {
+@@ -1085,7 +1154,8 @@ impl Forest {
+             lod: [cfg.lod, cfg.band, 0.0, 0.5],
+             mode: [3, 1, 1 | 4, u32::from(world.scene.has_widths())],
+             shadow: [cfg.dist, cfg.fade, cfg.gnd as f32, cfg.shadow as f32],
+-            thin: [if cfg.thin { 1.0 } else { 0.0 }, cfg.d0, cfg.d1, 0.0],
++            // (w: a live scene's shadows, `live_trace`)
++            thin: [if cfg.thin { 1.0 } else { 0.0 }, cfg.d0, cfg.d1, if ctx.live_shadows { 1.0 } else { 0.0 }],
+         };
+         Forest {
+             buffers,
+@@ -1107,6 +1177,7 @@ impl Forest {
+             march_bind,
+             depth_copy,
+             draws: Vec::new(),
++            horizon: ctx.live_shadows.then(|| Horizon::new(world.terrain)),
+             far,
+             far_gbuf,
+             light,
+@@ -1136,7 +1207,7 @@ impl Technique for Forest {
+         };
+         let grid_ms = now() - t0;
+         let grid_mb = ((grid.start.len() + grid.items.len() + grid.hmax.len()) * 4) as f64 / 1e6;
+-        self.buffers.upload(ctx, &inst, &grid, self.live.as_ref());
++        self.buffers.upload(ctx, world, &inst, &grid, self.live.as_ref());
+         self.live = LiveGrid::retain(inst, grid);
+         if (plants.len() * 8) as u64 > self.march_plants.size() {
+             self.march_plants = Self::pair_buffer(ctx, plants.len());
+@@ -1171,11 +1242,12 @@ impl Technique for Forest {
+         let t = &ctx.targets;
+         let moving = t.width != t.depth.width() || t.height != t.depth.height();
+         let travel = self.travel_shadows && moving;
+-        self.fu.hand[0] = self.far.set_motion(moving && world.scene.has_widths());
++        self.fu.hand[0] = self.far.set_motion((moving || ctx.live_shadows) && world.scene.has_widths());
+         self.fu.jit = [-j.x, j.y, if travel { 1.0 } else { 0.0 }, if moving { 1.0 } else { 0.0 }];
+         ctx.queue.write_buffer(&self.fu_buf, 0, bytemuck::bytes_of(&self.fu));
+         if frame.still == 0 {
+             self.meshes.gather(ctx, world, frame, self.cfg.lod, self.cfg.band, self.cfg.k);
++            if let Some(horizon) = &mut self.horizon { horizon.look(frame); }
+             self.tree.select(frame, &mut self.draws);
+             self.compact(ctx, world, frame);
+         }
+@@ -1193,6 +1265,7 @@ impl Technique for Forest {
              });
              ctx.active_view(&mut pass);
              self.meshes.draw(&mut pass);
@@ -2422,7 +3382,7 @@ index 361f941..9a3d5ef 100644
          }
  
          // ---- the middle band: the march, nearest first, in groups that each see the depth of
-@@ -1296,6 +1297,7 @@ impl Technique for Forest {
+@@ -1296,6 +1369,7 @@ impl Technique for Forest {
              for (k, b) in self.light_binds.iter().enumerate() {
                  pass.set_bind_group(k as u32, b, &[]);
              }

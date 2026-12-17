@@ -38,7 +38,10 @@ function numbers(value) {
   if (Array.isArray(value) || ArrayBuffer.isView(value)) return value
   if (value?.$packed && ArrayBuffer.isView(value.data)) {
     const { data, nullValue, divisor = 1 } = value
-    return Float64Array.from(data, (entry) => entry === nullValue ? NaN : entry / divisor)
+    // (a plain loop: Float64Array.from with a function takes ten times as long on a mountain's posts)
+    const out = new Float64Array(data.length)
+    for (let i = 0; i < out.length; i++) out[i] = data[i] === nullValue ? NaN : data[i] / divisor
+    return out
   }
   return []
 }
@@ -166,8 +169,12 @@ const SUN_COLOUR = [1, 0.92, 0.8]   // common.wgsl sun_color
 const MOON_SNOW_LUMA = 0.57
 const MOON_SHADE_LUMA = 0.26
 const MOON_GLOW_LUMA = 0.29
-// the moonlit sky dome (on the night's SKY_DOME_FLOOR): dark blue, the moon's disc bright in it
-const MOON_DOME = 0.06
+// the moonlit sky dome, which takes the place of the night's SKY_DOME_FLOOR: the moon's light scattered
+// in clear air, a deep navy. MOON_SKY is the colour shown overhead (sRGB, 0-1) at a strength of
+// MOON_SKY_AT, its light in proportion to the strength; MOON_SKY_LOW, how many times that light at the horizon
+const MOON_SKY = [0x04 / 255, 0x0a / 255, 0x26 / 255]
+const MOON_SKY_AT = 0.85
+const MOON_SKY_LOW = 1.9
 export function nightLightOf(value) {
   if (!value || typeof value !== 'object') return null
   const { elevationDegrees, azimuthDegrees, strength } = value
@@ -189,6 +196,31 @@ function scaleShowing(base, dir, exposure, target) {
   }
   return 0.5 * (lo + hi)
 }
+
+// the light of each channel that is shown as `colour` (sRGB, 0-1) at `exposure`
+const lightShowing = (colour, exposure) => colour.map((c) => {
+  let lo = 0, hi = 4
+  for (let i = 0; i < 40; i++) {
+    const mid = 0.5 * (lo + hi)
+    if (aces(mid) ** (1 / 2.2) < c) lo = mid
+    else hi = mid
+  }
+  return 0.5 * (lo + hi) / exposure
+})
+
+// frame-lamps-v1: a lamp's light, strength 1, on a surface that faces it 10 m ahead. As the moon's it
+// is set through the display: LAMP_SHOWN times the exposure in force, so it looks the same whatever
+// the night is exposed for. By day a lamp is lost in the light: it comes in from LAMP_FROM degrees of
+// the sun's height and is all there by LAMP_FULL.
+const LAMP_SHOWN = 6.4
+const LAMP_FROM = 1
+const LAMP_FULL = -6
+// sky-stars-v1: the brightest star's light on the same terms, and the sun's heights between which
+// the stars come out
+const STAR_SHOWN = 16
+const STARS_FROM = -4
+const STARS_FULL = -12
+const between = (v, from, to) => smooth(clamp((v - from) / (to - from), 0, 1))
 
 export function lightFor(env = {}, { live = false } = {}) {
   const light = env.forestLight
@@ -236,7 +268,7 @@ export function lightFor(env = {}, { live = false } = {}) {
   }
   // the scene's directional light: the sun, or the moon once it has taken over
   let directional = { azimuth: asked.azimuthDegrees, elevation: drawnElevation }
-  let moon = null
+  let moon = null, moonSky = [0, 0, 0, 1]
   const night = live ? nightLightOf(env.nightLight) : null
   const fade = night ? smooth(clamp(-drawnElevation / MOON_FULL_BELOW, 0, 1)) : 0
   if (night && fade > 0) {
@@ -254,11 +286,13 @@ export function lightFor(env = {}, { live = false } = {}) {
     const onSnow = MOON_COLOUR.map((c) => SNOW_ALBEDO * c / Math.PI * Math.sin(metered * Math.PI / 180))
     const lit = shade + (strength * MOON_SNOW_LUMA - shade) * (1 - grey)
     const full = up && grey < 1 ? scaleShowing(skyOnSnow.map((c) => c * (sky.skyScale + glow)), onSnow, settled, lit) : 0
-    sky = { ...sky, skyScale: sky.skyScale + glow, skyDome: Math.max(sky.skyDome, SKY_DOME_FLOOR + MOON_DOME * strength * (1 - grey)) }
+    sky = { ...sky, skyScale: sky.skyScale + glow, skyDome: sky.skyDome - SKY_DOME_FLOOR * strength * (1 - grey) }
+    moonSky = [...lightShowing(MOON_SKY, settled).map((c) => c * strength * (1 - grey) / MOON_SKY_AT), MOON_SKY_LOW]
     moon = { strength, up, tint: MOON_COLOUR.map((c, i) => c / SUN_COLOUR[i]), disc: strength * (1 - grey) }
     intensity = full
     if (up) directional = { azimuth: night.azimuthDegrees, elevation: night.elevationDegrees }
   }
+  const shown = exposure / 2 ** (finite(env.exposureStops) ? env.exposureStops : 0)
   const sun = { elevation: asked.elevationDegrees, azimuth: asked.azimuthDegrees, drawnElevation, drawnAzimuth: asked.azimuthDegrees, exposure }
   return {
     light: directional, ...(moon ? { moon } : {}),
@@ -269,7 +303,11 @@ export function lightFor(env = {}, { live = false } = {}) {
     viaLook: env.look === 'via',
     wetGround: env.weather === 'rain' && env.ground !== 'snow',
     wind: env.look === 'via' ? 0 : clamp(finite(env.windMs) ? env.windMs : 1, 0, 20),
-    ...(live ? { live: sky } : {}),
+    ...(live ? {
+      live: sky, moonSky,
+      lampLight: LAMP_SHOWN * between(drawnElevation, LAMP_FROM, LAMP_FULL) / shown,
+      starLight: STAR_SHOWN * between(drawnElevation, STARS_FROM, STARS_FULL) / shown,
+    } : {}),
   }
 }
 
@@ -438,9 +476,16 @@ function maskOf(scene, grids, half, region) {
     data[i * 4 + 1] = category
     data[i * 4 + 2] = Math.round(255 * age)
   }
+  // each grid's column and row under every texel's (indexAt, once an axis)
+  const under = grids.map((grid) => ({
+    grid,
+    columns: Array.from(axes, (x) => indexAt(grid, x, grid.south)),
+    rows: Array.from(axes, (y) => indexAt(grid, grid.west, -y)),
+  }))
   for (let j = 0; j < size; j++) for (let i = 0; i < size; i++) {
-    for (const grid of grids) {
-      const index = indexAt(grid, axes[i], -axes[j])
+    for (const { grid, columns, rows } of under) {
+      if (columns[i] < 0 || rows[j] < 0) continue
+      const index = rows[j] + columns[i]
       if (!finite(grid.heights[index])) continue
       const closure = grid.closure[index]
       const category = grid.cover[index]
@@ -692,7 +737,7 @@ function coarseForest(scene, grids, terrain, mask, byName) {
     const count = share >= 1 ? cell.stems : Math.max(1, Math.floor(cell.stems * share + random(col, row, 2203)))
     // A jittered sub-grid of the cell, its places taken in a fixed shuffled order.
     const side = Math.ceil(Math.sqrt(count))
-    const order = Array.from({ length: side * side }, (_, i) => i)
+    const order = side === 1 ? [0] : Array.from({ length: side * side }, (_, i) => i)
       .sort((a, b) => random(col * 16 + (a % 16), row, 3301 + a) - random(col * 16 + (b % 16), row, 3301 + b))
     const sub = stride / side
     const each = crownArea / count

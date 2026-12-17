@@ -1,13 +1,14 @@
 import init, { Harness, take_errors, unbrotli } from './pkg/si_web_harness.js'
 import { applyTileUpdates, encodeInstanceUpdate, encodeForest, lightFor, prepareScene } from './scene.mjs'
-import { FrameQueue, LIVE_IDLE_MS, MarkQueue, ShapeQueue, framePoints, frameLens, groomedSnowTexture, liveLight, meterBoost,
-  partTransforms, readMeshes, readShape } from './live.mjs'
+import { FrameQueue, LIVE_IDLE_MS, MarkQueue, ShapeQueue, frameLamps, framePoints, frameLens, groomedSnowTexture, liveLight, meterBoost,
+  partTransforms, readMeshes, readShape, rendererWork, shapeChange, skyStars } from './live.mjs'
 
 const ENGINE = 'smartimposter'
 const CAPABILITIES = ['forest-light-v1', 'packed-arrays', 'packed-arrays-v2', 'stand-components-v1', 'stand-fields-v1',
   'live-tree-tiles-v1', 'tree-tile-route-v1', 'viewing-gap-v1', 'render-options-v1', 'bc-species-v1',
   'live-frames-v1', 'scene-meshes-v1', 'snow-runs-v1', 'frame-points-v1', 'ground-marks-v1', 'mesh-shapes-v1',
-  'canopy-snow-v1', 'light-colour-v1', 'auto-exposure-v1', 'night-light-v1']
+  'canopy-snow-v1', 'light-colour-v1', 'auto-exposure-v1', 'night-light-v1',
+  'frame-lamps-v1', 'sky-stars-v1']
 const TECHNIQUE = 'forest'
 const MAX_PIXELS = 1_300_000
 const options = new URL(import.meta.url).searchParams
@@ -25,7 +26,7 @@ const frames = new FrameQueue()
 const marks = new MarkQueue()
 const shapes = new ShapeQueue()
 let live = false, liveTimer, pendingMeshes = null, liveParts = 0, liveLoaded = false
-let liveDrawn = 0, marksUsed = false, reshapedMeshes = new Map()
+let liveDrawn = 0, marksUsed = false, framed = false, reshapedMeshes = new Map()
 // Once a scene is driven live (a frame or meshes), its light is the live scenes' own (scene.mjs
 // lightFor): the sun sets, cloud takes it away and the sky's light dims at night.
 let liveScene = false, appliedLive = null
@@ -177,8 +178,9 @@ async function draw(now) {
     const liveFrame = frames.take()
     const lens = liveFrame ? frameLens(liveFrame) : camera
     const shape = shapeOf(lens)
-    const resize = !frameShape || frameShape.width !== shape.width || frameShape.height !== shape.height || frameShape.fov !== shape.fov
     const newScene = scene?.scene !== requestedScene
+    const change = shapeChange(frameShape, shape, !!liveFrame && !newScene)
+    const resize = change === 'size'
     if (resize || newScene) harness.set_motion(false)
     if (newScene) {
       clearance = null
@@ -188,7 +190,8 @@ async function draw(now) {
       bufferedForest = encodeForest(scene)
       harness.load_terrain(scene.terrain.bytes)
       harness.load_scene(bufferedForest.bytes)
-      if (liveLoaded || marksUsed) harness.live_clear()
+      if (liveLoaded || marksUsed || framed) harness.live_clear()
+      framed = false
       liveLoaded = false
       marksUsed = false
       liveParts = 0
@@ -255,20 +258,26 @@ async function draw(now) {
       canvas.width = shape.width
       canvas.height = shape.height
       harness.set_viewport(shape.width, shape.height, shape.fov)
+    } else if (change === 'lens') {
+      // a live scene's lens may open and close with every frame
+      harness.set_lens(shape.fov)
     }
     const env = environment ?? scene.scene.environment
     const lighting = lightFor(env, { live: liveScene })
     const extra = liveLight(env ?? {}, lighting, liveScene)
     // The live light is compiled into the shaders only while it is used: a road view's shaders stay
     // the same code as before it existed. Turning it on or off builds the renderer's passes again.
-    const shadersChanged = harness.set_live_shaders(extra.on)
+    const shadersChanged = harness.set_live_shaders(extra.on, liveScene)
     if (appliedEnvironment !== environment || newScene || appliedLive !== liveScene) {
       harness.set_light(lighting.light.azimuth, lighting.light.elevation, lighting.intensity, lighting.exposure, 1)
       // the moon is the light: the sky is still drawn from the sun
       if (lighting.moon?.up) harness.set_sky_sun(lighting.sun.drawnAzimuth, lighting.sun.drawnElevation, lighting.moon.disc)
       else harness.set_sky_sun(0, 0, 0)
+      harness.set_moon_sky(...(lighting.moonSky ?? [0, 0, 0, 1]))
       harness.set_live_light(extra.on, extra.canopySnow, extra.skyScale, extra.weather, extra.windEast, extra.windSouth,
         extra.cloudGrey, extra.skyDome, ...extra.sun, ...extra.sky)
+      harness.set_stars(liveScene ? skyStars(env?.stars) : new Float32Array(0))
+      harness.set_star_light(lighting.starLight ?? 0)
       appliedLive = liveScene
       harness.set_weather(lighting.cloud, lighting.snow, lighting.extinction, lighting.wind, lighting.viaLook, lighting.wetGround)
       const { canopyEV, groundEV, floor } = lighting.forestLight
@@ -297,7 +306,9 @@ async function draw(now) {
       harness.set_motion(false)
     }
     if (newScene) globalThis.siLiveTiles = !!scene.scene.liveTreeTiles
-    if (newScene || resize || shadersChanged) harness.start(TECHNIQUE)
+    const work = rendererWork({ newScene, resize, shadersChanged, nearArrived: refresh })
+    if (work === 'start') harness.start(TECHNIQUE)
+    else if (work === 'refresh') harness.refresh_meshes()
     const metering = liveScene && env?.exposure === 'auto'
     harness.set_meter(metering)
     if (metering) {
@@ -308,10 +319,13 @@ async function draw(now) {
       boost = 1
       harness.set_exposure(lighting.exposure)
     }
-    else if (refresh) harness.refresh_meshes()
     const inMotion = moving && !live
     harness.set_motion(inMotion)
-    if (liveFrame) harness.live_frame(liveFrame.near ?? 0, partTransforms(liveFrame.transforms, liveParts), framePoints(liveFrame.points))
+    if (liveFrame) {
+      framed = true
+      harness.live_frame(liveFrame.near ?? 0, partTransforms(liveFrame.transforms, liveParts), framePoints(liveFrame.points))
+      harness.live_lamps(frameLamps(liveFrame.lamps), lighting.lampLight ?? 0)
+    }
     const gap = lens.viewingGap
     harness.set_viewing_gap(gap?.bearingDegrees ?? 0, gap?.halfAngleDegrees ?? 0, gap?.lengthMeters ?? 0)
     const [east, north, height] = lens.position

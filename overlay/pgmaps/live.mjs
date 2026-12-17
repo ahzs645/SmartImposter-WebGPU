@@ -3,7 +3,8 @@
 // The pure parts of the worker's handling, kept apart from WebGPU so they can be tested in Node.
 
 export const LIVE_CAPABILITIES = ['live-frames-v1', 'scene-meshes-v1', 'snow-runs-v1', 'frame-points-v1',
-  'ground-marks-v1', 'mesh-shapes-v1', 'canopy-snow-v1', 'light-colour-v1', 'auto-exposure-v1', 'night-light-v1']
+  'ground-marks-v1', 'mesh-shapes-v1', 'canopy-snow-v1', 'light-colour-v1', 'auto-exposure-v1', 'night-light-v1',
+  'frame-lamps-v1', 'sky-stars-v1']
 /** Without a frame for this long the view may settle as a road view does. */
 export const LIVE_IDLE_MS = 300
 const DEFAULT_ROUGHNESS = 0.9
@@ -51,6 +52,26 @@ function validCamera(camera) {
 export function frameLens(frame) {
   const { position, bearingDegrees, pitchDegrees, verticalFovDegrees } = frame.camera
   return { position: [...position], bearingDegrees, pitchDegrees, rollDegrees: 0, verticalFovDegrees }
+}
+
+/**
+ * What the picture needs when its shape changes: 'size' a new viewport and the renderer started again,
+ * 'lens' (only while live frames drive a scene that is already up) just the new field of view, or null.
+ */
+export function shapeChange(was, now, driven) {
+  if (!was || was.width !== now.width || was.height !== now.height) return 'size'
+  if (was.fov === now.fov) return null
+  return driven ? 'lens' : 'size'
+}
+
+/**
+ * What the renderer must do again before the next picture: 'start' all of it, 'refresh' only the near
+ * trees (their models have just arrived), or null. Nothing else that changes in the same picture, such as
+ * its exposure being metered, may take the place of either.
+ */
+export function rendererWork({ newScene, resize, shadersChanged, nearArrived }) {
+  if (newScene || resize || shadersChanged) return 'start'
+  return nearArrived ? 'refresh' : null
 }
 
 /**
@@ -223,6 +244,29 @@ export function framePoints(points) {
   const whole = points.length - points.length % 5
   return points instanceof Float32Array ? points.subarray(0, whole) : Float32Array.from(points.slice(0, whole))
 }
+
+/** At most this many lamps a frame, and stars in a sky. */
+export const MAX_LAMPS = 4
+export const MAX_STARS = 2048
+
+/** The first `most` whole groups of `each` numbers, or none when `value` is not a list of numbers. */
+function groups(value, each, most) {
+  if (!(value instanceof Float32Array) && !Array.isArray(value)) return new Float32Array(0)
+  const whole = Math.min(value.length - value.length % each, each * most)
+  return value instanceof Float32Array ? value.subarray(0, whole) : Float32Array.from(value.slice(0, whole))
+}
+
+/**
+ * A frame's lamps (`frame-lamps-v1`), 12 numbers each in the package frame: where it is, the way it
+ * points, its colour (linear), strength, reach (m) and half angle (degrees). Absent: none.
+ */
+export const frameLamps = (lamps) => groups(lamps, 12, MAX_LAMPS)
+
+/**
+ * The stars of `pgmaps-environment` (`sky-stars-v1`), five numbers each: the unit direction east, north
+ * and up, the brightness (the brightest 1) and the warmth. Absent: none.
+ */
+export const skyStars = (stars) => groups(stars, 5, MAX_STARS)
 
 /** Whether a scene package is a groomed-snow scene: snow on the ground and a `snowRuns` grid. */
 export function groomedSnowScene(scene, environment = scene?.environment) {

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { FrameQueue, LIVE_CAPABILITIES, MarkQueue, METER_KEY, ShapeQueue, framePoints, meterBoost, meterCap, frameLens, groomedSnowScene, groomedSnowTexture, liveLight,
-  partTransforms, readMeshes, readShape } from './live.mjs'
+  frameLamps, partTransforms, readMeshes, readShape, rendererWork, shapeChange, skyStars } from './live.mjs'
 import { encodeForest, lightFor, nightLightOf, prepareScene } from './scene.mjs'
 import { readFile } from 'node:fs/promises'
 
@@ -418,4 +418,88 @@ test('twilight falls to the moonlit night without dipping under it', () => {
   }
   // twilight brighter than the moon keeps its own light: the moon adds none at -1
   assert.equal(lightFor(moonAt(-1), { live: true }).intensity, 0)
+})
+
+test('near trees that arrive are put in whatever else the picture does, metering its light included', () => {
+  const nothing = { newScene: false, resize: false, shadersChanged: false, nearArrived: false }
+  assert.equal(rendererWork(nothing), null)
+  assert.equal(rendererWork({ ...nothing, nearArrived: true }), 'refresh')
+  for (const key of ['newScene', 'resize', 'shadersChanged']) {
+    assert.equal(rendererWork({ ...nothing, [key]: true }), 'start')
+    assert.equal(rendererWork({ ...nothing, [key]: true, nearArrived: true }), 'start')
+  }
+  // a picture that meters its exposure is told nothing different: metering is no part of the question
+  assert.equal(rendererWork({ ...nothing, nearArrived: true, metering: true }), 'refresh')
+})
+
+test('a live scene follows its lens without starting the renderer again', () => {
+  const shape = { width: 1280, height: 720, fov: 58 }
+  assert.equal(shapeChange(undefined, shape, true), 'size')
+  assert.equal(shapeChange(shape, { ...shape }, true), null)
+  assert.equal(shapeChange(shape, { ...shape, fov: 57.9 }, true), 'lens')
+  assert.equal(shapeChange(shape, { ...shape, fov: 16 }, true), 'lens')
+  assert.equal(shapeChange(shape, { ...shape, width: 1279, fov: 16 }, true), 'size')
+  // a road view does as it always did
+  assert.equal(shapeChange(shape, { ...shape, fov: 57.9 }, false), 'size')
+})
+
+test('a clear moonlit sky is a deep navy, in proportion to the moon and gone under cloud', () => {
+  const at = (nightLight, cloudCover = 0, live = true) => lightFor({ sunPosition: { elevationDegrees: -25, azimuthDegrees: 320 }, exposure: 'auto', cloudCover, ...(nightLight ? { nightLight } : {}) }, { live })
+  const moon = (strength) => ({ elevationDegrees: 40, azimuthDegrees: 140, strength })
+  const aces = (x) => Math.min(1, (x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14))
+  const clear = at(moon(0.85))
+  const shown = clear.moonSky.slice(0, 3).map((c) => Math.round(255 * aces(c * clear.exposure) ** (1 / 2.2)))
+  assert.deepEqual(shown, [0x04, 0x0a, 0x26])
+  assert.ok(clear.moonSky[3] > 1, 'lifting towards the horizon')
+  assert.ok(clear.live.skyDome < at().live.skyDome, 'in place of the night sky, not on top of it')
+  assert.ok(Math.abs(at(moon(0.425)).moonSky[2] * 2 - clear.moonSky[2]) < 1e-9)
+  assert.deepEqual(at(moon(0.85), 1).moonSky.slice(0, 3), [0, 0, 0])
+  assert.equal(at(moon(0.85), 1).live.skyDome, at(undefined, 1).live.skyDome)
+  assert.deepEqual(at().moonSky, [0, 0, 0, 1], 'none without a moon')
+  assert.equal(at(moon(0.85), 0, false).moonSky, undefined, 'nor in a road view')
+})
+
+test('a frame carries at most four whole lamps; without the field there are none', () => {
+  const lamp = [1, 2, 3, 0, 1, 0, 1, 0.9, 0.8, 1, 60, 28]
+  assert.equal(frameLamps(undefined).length, 0)
+  assert.equal(frameLamps(null).length, 0)
+  assert.equal(frameLamps('lamp').length, 0)
+  assert.deepEqual([...frameLamps(Float32Array.from(lamp))], [...Float32Array.from(lamp)])
+  assert.equal(frameLamps([...lamp, 5, 6, 7]).length, 12)
+  assert.equal(frameLamps(Float32Array.from(Array.from({ length: 6 }, () => lamp).flat())).length, 48)
+})
+
+test('a lamp is the light of the night near it, and nothing by day', () => {
+  const env = (elevationDegrees, more = {}) => ({ sunPosition: { elevationDegrees, azimuthDegrees: 200 }, exposure: 'auto', cloudCover: 0, ground: 'snow', ...more })
+  const lamp = (e) => lightFor(e, { live: true })
+  for (const elevation of [1, 5, 30]) assert.equal(lamp(env(elevation)).lampLight, 0)
+  // coming in through dusk
+  let last = 0
+  for (const elevation of [0, -1, -2, -3, -4, -5, -6]) {
+    const { lampLight, exposure } = lamp(env(elevation))
+    assert.ok(lampLight * exposure > last)
+    last = lampLight * exposure
+  }
+  assert.ok(lamp(env(0.5)).lampLight * lamp(env(0.5)).exposure < 0.1, 'too little before sunset to move the light meter')
+  // and it shows the same whatever the night is exposed for; the page's own stops brighten it as the rest
+  const clear = lamp(env(-20)), cloudy = lamp(env(-20, { cloudCover: 1 })), stops = lamp(env(-20, { exposureStops: 1 }))
+  assert.ok(clear.exposure !== cloudy.exposure)
+  assert.ok(Math.abs(clear.lampLight * clear.exposure - cloudy.lampLight * cloudy.exposure) < 1e-9)
+  assert.ok(Math.abs(stops.lampLight - clear.lampLight) < 1e-9)
+  // well above a full moon's on the same snow
+  const moon = lamp(env(-20, { nightLight: { elevationDegrees: 40, azimuthDegrees: 100, strength: 1 } }))
+  assert.ok(moon.lampLight > 3 * moon.intensity)
+  assert.equal(lightFor(env(-20)).lampLight, undefined, 'a road view has no lamps')
+})
+
+test('stars are read whole, at most 2048, and come out from -4 to -12 degrees', () => {
+  assert.equal(skyStars(undefined).length, 0)
+  assert.equal(skyStars(new Float32Array(13)).length, 10)
+  assert.equal(skyStars(new Float32Array(5 * 3000)).length, 5 * 2048)
+  const light = (elevationDegrees) => lightFor({ sunPosition: { elevationDegrees, azimuthDegrees: 200 }, exposure: 'auto' }, { live: true })
+  for (const elevation of [20, 0, -4]) assert.equal(light(elevation).starLight, 0)
+  const shown = [-5, -7, -9, -12].map((e) => light(e).starLight * light(e).exposure)
+  for (let i = 1; i < shown.length; i++) assert.ok(shown[i] > shown[i - 1])
+  assert.ok(Math.abs(light(-12).starLight * light(-12).exposure - light(-40).starLight * light(-40).exposure) < 1e-9)
+  assert.equal(lightFor({ sunPosition: { elevationDegrees: -30, azimuthDegrees: 0 } }).starLight, undefined, 'a road view draws none')
 })

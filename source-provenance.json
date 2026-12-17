@@ -26,8 +26,8 @@
     }
   ],
   "composition": {
-    "expectedTree": "db5a55be34cc6e9daa516d9e451e058ab029a5b3",
-    "inputsSha256": "9bada1c1e1455ed6d5f152982ccc6d71ca04df7e7d6b72e5b1b9de54e58a8730",
+    "expectedTree": "a00b1673b84528ffb845280568e8839ae9a05824",
+    "inputsSha256": "70bdaabed1aaaf142fcc529fc0eaac3018fc715259a69e42aefdd1109f664c26",
     "commitIdentity": {
       "name": "Integration Builder",
       "email": "noreply@local.invalid",
@@ -200,23 +200,27 @@
     },
     {
       "file": "patches/0011-pgmaps-live-scenes.patch",
-      "purpose": "Draw PGMaps live scenes (live-frames-v1, scene-meshes-v1, frame-points-v1, snow-runs-v1, ground-marks-v1, mesh-shapes-v1, canopy-snow-v1, light-colour-v1; the light meter for auto-exposure-v1; the sky drawn from the sun while the moon of night-light-v1 is the light): page meshes (reshaped ones too) written into the forest G-buffer and lit, shadowed and hazed by its lighting pass, moving parts placed from each frame and given same-pixel temporal history, a sun shadow map of the meshes round the eye, soft points over the resolved picture, a groomed-snow mask with fine grooves, a height map of ground marks round the eye, falling snow and rain round the eye, snow on the crowns, sun and sky colours and the live light (night, cloud, rain on meshes, their undersides lit by the light on the snow below), and a nearer near plane when a frame asks for one. The live light is compiled in only while used, so road-view shaders are unchanged; nothing runs until a page sends live data.",
+      "purpose": "Draw PGMaps live scenes (live-frames-v1, scene-meshes-v1, frame-points-v1, snow-runs-v1, ground-marks-v1, mesh-shapes-v1, canopy-snow-v1, light-colour-v1; the light meter for auto-exposure-v1; the sky drawn from the sun while the moon of night-light-v1 is the light; frame-lamps-v1, sky-stars-v1): page meshes (reshaped ones too) written into the forest G-buffer and lit, shadowed and hazed by its lighting pass, moving parts placed from each frame and given same-pixel temporal history, a sun shadow map of the meshes round the eye, soft points over the resolved picture, a groomed-snow mask with fine grooves, a height map of ground marks round the eye, falling snow and rain round the eye, snow on the crowns, sun and sky colours and the live light (night, cloud, rain on meshes, their undersides lit by the light on the snow below), lamps that move with a frame, stars, and a nearer near plane when a frame asks for one. A scene that frames drive costs less to draw: far from the eye its sun shadows are estimated from the stand instead of marched tree by tree, none are traced with no direct sun, trees wholly behind the ground are not marched, and a change of lens is followed without building the renderer again. The live light is compiled in only while used, so road-view shaders are unchanged; nothing runs until a page sends live data.",
       "removeWhen": "Upstream offers host-supplied meshes, per-frame dynamic transforms, particles and surface masks in its combined renderer, or the integration moves these passes into an owned renderer module outside the patch series.",
-      "sha256": "f89e9e3dd6c6465f826795bf9ecd8aabc6b79ce33159375ead3e0250794519f7",
+      "sha256": "488272f09388bdd5b350098f23d08d3aef40ad1f1a0b67543fb39f5560c159be",
       "paths": [
         "harness/src/gpu.rs",
         "harness/src/lib.rs",
         "harness/src/live_marks.rs",
         "harness/src/live_scene.rs",
         "harness/src/shaders/common.wgsl",
+        "harness/src/shaders/live_lamps.wgsl",
         "harness/src/shaders/live_marks.wgsl",
         "harness/src/shaders/live_mesh.wgsl",
         "harness/src/shaders/live_meter.wgsl",
         "harness/src/shaders/live_points.wgsl",
         "harness/src/shaders/live_precip.wgsl",
         "harness/src/shaders/live_shadow.wgsl",
+        "harness/src/shaders/live_stars.wgsl",
+        "harness/src/techniques/forest/horizon.rs",
         "harness/src/techniques/forest/light.wgsl",
         "harness/src/techniques/forest/live_light.wgsl",
+        "harness/src/techniques/forest/march.wgsl",
         "harness/src/techniques/near/temporal.wgsl",
         "harness/src/techniques/tz_forest.rs"
       ]
@@ -298,30 +302,30 @@
       "file": "overlay/pgmaps/live.mjs",
       "target": "pgmaps/live.mjs",
       "mode": "100644",
-      "sha256": "541ec5afd9deb3bffbbf9dfab548b921e6553de6a26250d5b830759ff9972890",
-      "blob": "2885112e33071857f0689b4121807ac067bbbe74"
+      "sha256": "e9cbed1306722574e69909a29d6a03bdeabba4d6643174dbd7b9148c6c125334",
+      "blob": "31c982e21b64d56867a6b9e782dc53636544febb"
     },
     {
       "file": "overlay/pgmaps/live.test.mjs",
       "target": "pgmaps/live.test.mjs",
       "mode": "100644",
-      "sha256": "816a5c491d093f0af9315dabc1d3bb02ecd27201ea888ca0d78414d43df6493d",
-      "blob": "39c5fd7708815ae20828ba25198da5fc4b82bbd2"
+      "sha256": "bd581ec60123c44e2675835efe5c7f80b584da07a74f1c6588b1930bff9f989d",
+      "blob": "d38e53b0f799437872b50ed6fe7afdc30b7218b0"
     },
     {
       "file": "overlay/pgmaps/pgmaps-engine.js",
       "target": "pgmaps/pgmaps-engine.js",
       "mode": "100644",
-      "sha256": "fe9a8cda6c1066567c17f98deccb7b0453c860925c0821b0e5fdb50e6b42cde6",
-      "blob": "c2b160f5f454e70b3f3732b46afe24644f950c49",
+      "sha256": "9bbc8adb10c5435b1416ec0b56aa97734825fc0b676b73cac7e4ac792e9ea609",
+      "blob": "a808e628312360869d69c3a77f058fba32817408",
       "bootstrapSourceUrl": "https://github.com/ahzs645/SmartImposter-WebGPU/blob/19e2a3a70dec8f2d46e327bfc4c68c15e039cb28/pgmaps/pgmaps-engine.js"
     },
     {
       "file": "overlay/pgmaps/scene.mjs",
       "target": "pgmaps/scene.mjs",
       "mode": "100644",
-      "sha256": "23f96ccad76f22a571a4cf1210edcb6dfb4121b4ed487d8b130f5faef4d630a5",
-      "blob": "14e2a4ab2e12e5d292608edd85b78e742ee0fe32",
+      "sha256": "1deed332d1b326e5ceaca27f092104bbb6e4894c8d480a956b1bf1952cfd6921",
+      "blob": "02bc0030dee4fd99765a756e7ac43914705327db",
       "bootstrapSourceUrl": "https://github.com/ahzs645/SmartImposter-WebGPU/blob/19e2a3a70dec8f2d46e327bfc4c68c15e039cb28/pgmaps/scene.mjs"
     },
     {
