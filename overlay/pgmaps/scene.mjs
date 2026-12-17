@@ -148,6 +148,41 @@ function liveSun(drawnElevation, cloud) {
   return clearSun * smooth(clamp((drawnElevation + 1) / 4, 0, 1)) * (1 - cloud * cloud)
 }
 
+// night-light-v1: the moon takes over the scene's one directional light as the sun goes down (the
+// sun gives none below the horizon), fading in from 0 to MOON_FULL_BELOW degrees under. Its light is
+// set through the display: moonlit level snow (the moon at MOON_REFERENCE_DEGREES) and snow in its
+// shadow, lit by the moonlit sky, are shown at these lumas at strength 1 on a clear night, whatever
+// the exposure in force; under full cloud the direct moon goes and the glow shows the snow at
+// MOON_GLOW_LUMA. Strength and cloud scale the light itself, so a weak moon is darker still.
+const MOON_FULL_BELOW = 6
+const MOON_REFERENCE_DEGREES = 35
+const MOON_COLOUR = [0.7, 0.82, 1]
+const SUN_COLOUR = [1, 0.92, 0.8]   // common.wgsl sun_color
+const MOON_SNOW_LUMA = 0.27
+const MOON_SHADE_LUMA = 0.11
+const MOON_GLOW_LUMA = 0.16
+export function nightLightOf(value) {
+  if (!value || typeof value !== 'object') return null
+  const { elevationDegrees, azimuthDegrees, strength } = value
+  if (![elevationDegrees, azimuthDegrees, strength].every(finite)) return null
+  const s = clamp(strength, 0, 1)
+  if (s <= 0) return null
+  return { elevationDegrees: clamp(elevationDegrees, -90, 90), azimuthDegrees: ((azimuthDegrees % 360) + 360) % 360, strength: s }
+}
+// how much of `dir` (linear colour) added to `base` is shown at `target` luma at `exposure`
+function scaleShowing(base, dir, exposure, target) {
+  const shown = (k) => luminance(base.map((c, i) => aces((c + k * dir[i]) * exposure) ** (1 / 2.2)))
+  if (shown(0) >= target) return 0
+  let lo = 0, hi = 1
+  while (shown(hi) < target && hi < 1e5) hi *= 2
+  for (let i = 0; i < 40; i++) {
+    const mid = 0.5 * (lo + hi)
+    if (shown(mid) < target) lo = mid
+    else hi = mid
+  }
+  return 0.5 * (lo + hi)
+}
+
 export function lightFor(env = {}, { live = false } = {}) {
   const light = env.forestLight
   const stops = v => finite(v) ? clamp(v, -2, 2) : 0
@@ -163,8 +198,8 @@ export function lightFor(env = {}, { live = false } = {}) {
   const cloud = env.cloudCover ?? 0.25
   const visibility = env.visibilityKm ?? 55
   const clearSun = drawnElevation > 0 ? 0.9 + 3.7 * Math.sqrt(Math.sin(drawnElevation * Math.PI / 180)) : 0
-  const sky = live ? liveSky(drawnElevation, cloud) : null
-  const intensity = live ? liveSun(drawnElevation, cloud) : clearSun * (1 - 0.72 * cloud)
+  let sky = live ? liveSky(drawnElevation, cloud) : null
+  let intensity = live ? liveSun(drawnElevation, cloud) : clearSun * (1 - 0.72 * cloud)
   const daylight = clamp((drawnElevation + 4) / 8, 0, 1)
   const lit = live
     ? intensity * Math.max(0, Math.sin(drawnElevation * Math.PI / 180)) + 0.6 * sky.skyScale
@@ -192,8 +227,35 @@ export function lightFor(env = {}, { live = false } = {}) {
     }
     exposure = clamp(metered_exposure, AUTO_RANGE[0], AUTO_RANGE[1]) * 2 ** (finite(env.exposureStops) ? env.exposureStops : 0)
   }
+  // the scene's directional light: the sun, or the moon once it has taken over
+  let directional = { azimuth: asked.azimuthDegrees, elevation: drawnElevation }
+  let moon = null
+  const night = live ? nightLightOf(env.nightLight) : null
+  const fade = night ? smooth(clamp(-drawnElevation / MOON_FULL_BELOW, 0, 1)) : 0
+  if (night && fade > 0) {
+    const strength = night.strength * fade
+    const grey = cloud * cloud
+    const settled = exposure / 2 ** (finite(env.exposureStops) ? env.exposureStops : 0)
+    const skyTint = tint(env.skyColour)
+    const skyOnSnow = SKY_UP.map((c, i) => SNOW_ALBEDO * c * skyTint[i] * (1 + (OVERCAST_SKY_TINT[i] - 1) * grey))
+    // the moonlit sky's light: snow in the moon's shadow (under cloud, all of it) readable but dim
+    const glow = scaleShowing(skyOnSnow.map((c) => c * sky.skyScale), skyOnSnow, settled,
+      MOON_SHADE_LUMA + (MOON_GLOW_LUMA - MOON_SHADE_LUMA) * grey)
+    // the moon itself, on level snow, as it would light it from MOON_REFERENCE_DEGREES
+    const onSnow = MOON_COLOUR.map((c) => SNOW_ALBEDO * c / Math.PI * Math.sin(MOON_REFERENCE_DEGREES * Math.PI / 180))
+    const full = scaleShowing(skyOnSnow.map((c) => c * (sky.skyScale + glow)), onSnow, settled, MOON_SNOW_LUMA)
+    sky = { ...sky, skyScale: sky.skyScale + glow * strength, skyDome: Math.min(1, sky.skyDome + 0.5 * strength * (1 - grey)) }
+    moon = { strength, up: night.elevationDegrees > 0, tint: MOON_COLOUR.map((c, i) => c / SUN_COLOUR[i]), disc: strength * (1 - grey) }
+    if (moon.up) {
+      directional = { azimuth: night.azimuthDegrees, elevation: night.elevationDegrees }
+      intensity = full * strength * (1 - grey)
+    } else {
+      intensity = 0
+    }
+  }
   const sun = { elevation: asked.elevationDegrees, azimuth: asked.azimuthDegrees, drawnElevation, drawnAzimuth: asked.azimuthDegrees, exposure }
   return {
+    light: directional, ...(moon ? { moon } : {}),
     sun, intensity, exposure, cloud, forestLight, snow: env.ground === 'snow' ? 1 : 0,
     extinction: visibility >= 1000 ? 0 : 3.912 / (Math.max(0.1, visibility) * 1000),
     // Standalone scenes without a look retain their weather. PGMaps sends an explicit

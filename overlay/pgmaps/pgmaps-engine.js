@@ -7,7 +7,7 @@ const ENGINE = 'smartimposter'
 const CAPABILITIES = ['forest-light-v1', 'packed-arrays', 'packed-arrays-v2', 'stand-components-v1', 'stand-fields-v1',
   'live-tree-tiles-v1', 'tree-tile-route-v1', 'viewing-gap-v1', 'render-options-v1', 'bc-species-v1',
   'live-frames-v1', 'scene-meshes-v1', 'snow-runs-v1', 'frame-points-v1', 'ground-marks-v1', 'mesh-shapes-v1',
-  'canopy-snow-v1', 'light-colour-v1', 'auto-exposure-v1']
+  'canopy-snow-v1', 'light-colour-v1', 'auto-exposure-v1', 'night-light-v1']
 const TECHNIQUE = 'forest'
 const MAX_PIXELS = 1_300_000
 const options = new URL(import.meta.url).searchParams
@@ -263,7 +263,10 @@ async function draw(now) {
     // the same code as before it existed. Turning it on or off builds the renderer's passes again.
     const shadersChanged = harness.set_live_shaders(extra.on)
     if (appliedEnvironment !== environment || newScene || appliedLive !== liveScene) {
-      harness.set_light(lighting.sun.drawnAzimuth, lighting.sun.drawnElevation, lighting.intensity, lighting.exposure, 1)
+      harness.set_light(lighting.light.azimuth, lighting.light.elevation, lighting.intensity, lighting.exposure, 1)
+      // the moon is the light: the sky is still drawn from the sun
+      if (lighting.moon?.up) harness.set_sky_sun(lighting.sun.drawnAzimuth, lighting.sun.drawnElevation, lighting.moon.disc)
+      else harness.set_sky_sun(0, 0, 0)
       harness.set_live_light(extra.on, extra.canopySnow, extra.skyScale, extra.weather, extra.windEast, extra.windSouth,
         extra.cloudGrey, extra.skyDome, ...extra.sun, ...extra.sky)
       appliedLive = liveScene

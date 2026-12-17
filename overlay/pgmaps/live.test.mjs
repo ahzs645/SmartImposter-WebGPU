@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { FrameQueue, LIVE_CAPABILITIES, MarkQueue, METER_KEY, ShapeQueue, framePoints, meterBoost, meterCap, frameLens, groomedSnowScene, groomedSnowTexture, liveLight,
   partTransforms, readMeshes, readShape } from './live.mjs'
-import { encodeForest, lightFor, prepareScene } from './scene.mjs'
+import { encodeForest, lightFor, nightLightOf, prepareScene } from './scene.mjs'
 import { readFile } from 'node:fs/promises'
 
 const camera = { position: [1, 2, 3], bearingDegrees: 90, pitchDegrees: -5, verticalFovDegrees: 58 }
@@ -319,4 +319,65 @@ test('the meter raises the shaded view of a low sun to daylight, and leaves day,
   assert.equal(meterBoost(METER_KEY / 2, 1, 3), 2, 'only as far as the key')
   assert.equal(meterBoost(NaN, 1, 3), 1, 'no reading yet: no change')
   for (let e = -5; e < 12; e += 0.25) assert(meterCap(e) >= 1 && meterCap(e) <= 3)
+})
+
+const moonAt = (sun, extra = {}) => ({ sunPosition: { azimuthDegrees: 300, elevationDegrees: sun }, cloudCover: 0, exposure: 'auto',
+  nightLight: { elevationDegrees: 35, azimuthDegrees: 170, strength: 1 }, ...extra })
+
+test('without nightLight, or in a road view, the night is exactly as before', () => {
+  const plain = { sunPosition: { azimuthDegrees: 300, elevationDegrees: -30 }, cloudCover: 0, exposure: 'auto' }
+  const live = lightFor(plain, { live: true })
+  assert.equal(live.moon, undefined)
+  assert.deepEqual(live.light, { azimuth: 300, elevation: -30 })
+  for (const nightLight of [undefined, null, {}, { elevationDegrees: 35, azimuthDegrees: 170, strength: 0 }, { elevationDegrees: NaN, azimuthDegrees: 170, strength: 1 }]) {
+    assert.deepEqual(lightFor({ ...plain, nightLight }, { live: true }), live, JSON.stringify(nightLight))
+  }
+  // a road view is never sent it, and would ignore it
+  assert.deepEqual(lightFor({ ...plain, nightLight: { elevationDegrees: 35, azimuthDegrees: 170, strength: 1 } }), lightFor(plain))
+  assert.equal(liveLight(plain, live, true).sun.join(), '1,1,1')
+})
+
+test('nightLight is read and bounded', () => {
+  assert.deepEqual(nightLightOf({ elevationDegrees: 120, azimuthDegrees: 370, strength: 3 }), { elevationDegrees: 90, azimuthDegrees: 10, strength: 1 })
+  assert.deepEqual(nightLightOf({ elevationDegrees: 20, azimuthDegrees: -90, strength: 0.4 }), { elevationDegrees: 20, azimuthDegrees: 270, strength: 0.4 })
+  assert.equal(nightLightOf({ elevationDegrees: 20, azimuthDegrees: 10, strength: -1 }), null)
+  assert.equal(nightLightOf({ elevationDegrees: 20, azimuthDegrees: 10 }), null)
+  assert.equal(nightLightOf('moon'), null)
+})
+
+test('the moon takes over through twilight, casts the light at strength and fades under cloud', () => {
+  const day = lightFor(moonAt(10), { live: true })
+  assert.equal(day.moon, undefined, 'nothing while the sun is up')
+  assert.deepEqual(day.light, { azimuth: 300, elevation: 10 })
+  const night = lightFor(moonAt(-30), { live: true })
+  assert(night.moon.up && night.intensity > 0)
+  assert.deepEqual(night.light, { azimuth: 170, elevation: 35 }, 'the light comes from the moon')
+  assert.equal(night.moon.strength, 1, 'all of it with the sun 6 degrees under')
+  assert.equal(lightFor(moonAt(-6), { live: true }).moon.strength, 1)
+  assert(Math.abs(lightFor(moonAt(-3), { live: true }).moon.strength - 0.5) < 1e-9, 'half way through the fade')
+  const weak = lightFor(moonAt(-30, { nightLight: { elevationDegrees: 35, azimuthDegrees: 170, strength: 0.3 } }), { live: true })
+  assert(Math.abs(weak.intensity - 0.3 * night.intensity) < 1e-9, 'strength scales the light')
+  assert(weak.live.skyScale < night.live.skyScale)
+  // under cloud: no moon shadows, a faint glow instead
+  const cloudy = lightFor(moonAt(-30, { weather: 'overcast', cloudCover: 1 }), { live: true })
+  assert.equal(cloudy.intensity, 0)
+  assert.equal(cloudy.moon.disc, 0)
+  assert(cloudy.live.skyScale > lightFor({ ...moonAt(-30, { weather: 'overcast', cloudCover: 1 }), nightLight: undefined }, { live: true }).live.skyScale)
+  assert(lightFor(moonAt(-30, { cloudCover: 0.5 }), { live: true }).intensity < night.intensity)
+  // a moon below the horizon lights only the sky
+  const set = lightFor(moonAt(-30, { nightLight: { elevationDegrees: -5, azimuthDegrees: 170, strength: 1 } }), { live: true })
+  assert.equal(set.intensity, 0)
+  assert(!set.moon.up && set.live.skyScale > 0.02)
+  // its own cool colour while it lights the scene; the page's colours stay on the sun
+  const tinted = liveLight({ ...moonAt(-30), sunColour: [1, 0.5, 0.2] }, night, true)
+  assert(tinted.sun[2] > tinted.sun[0], 'blue-white')
+  // moonlit level snow is shown dark but readable, whatever the exposure in force
+  const aces = (x) => Math.min(1, Math.max(0, (x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14)))
+  for (const extra of [{}, { skyColour: [0.55, 0.65, 1] }]) {
+    const l = lightFor(moonAt(-30, extra), { live: true })
+    const tint = extra.skyColour ?? [1, 1, 1]
+    const c = [0.13, 0.2, 0.36].map((v, i) => aces(0.75 * (v * tint[i] * l.live.skyScale + [0.7, 0.82, 1][i] * l.intensity / Math.PI * Math.sin(35 * Math.PI / 180)) * l.exposure) ** (1 / 2.2))
+    const luma = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+    assert(Math.abs(luma - 0.27) < 0.01, `moonlit snow ${luma}`)
+  }
 })

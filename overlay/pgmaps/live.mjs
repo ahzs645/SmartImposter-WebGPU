@@ -3,7 +3,7 @@
 // The pure parts of the worker's handling, kept apart from WebGPU so they can be tested in Node.
 
 export const LIVE_CAPABILITIES = ['live-frames-v1', 'scene-meshes-v1', 'snow-runs-v1', 'frame-points-v1',
-  'ground-marks-v1', 'mesh-shapes-v1', 'canopy-snow-v1', 'light-colour-v1', 'auto-exposure-v1']
+  'ground-marks-v1', 'mesh-shapes-v1', 'canopy-snow-v1', 'light-colour-v1', 'auto-exposure-v1', 'night-light-v1']
 /** Without a frame for this long the view may settle as a road view does. */
 export const LIVE_IDLE_MS = 300
 const DEFAULT_ROUGHNESS = 0.9
@@ -202,7 +202,8 @@ export function liveLight(env = {}, lighting, live) {
     windSouth: 0,
     cloudGrey: live ? lighting?.live?.cloudGrey ?? 0 : 0,
     skyDome: live ? lighting?.live?.skyDome ?? 1 : 1,
-    sun: sun ?? [1, 1, 1],
+    // while the moon is the light it lights in its own colour; the page's colours stay on the sun
+    sun: lighting?.moon?.up ? lighting.moon.tint : sun ?? [1, 1, 1],
     sky: sky ?? [1, 1, 1],
   }
 }

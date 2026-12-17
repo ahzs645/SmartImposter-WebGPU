@@ -1,5 +1,5 @@
 diff --git a/harness/src/gpu.rs b/harness/src/gpu.rs
-index f1ed729..5e28874 100644
+index f1ed729..438d586 100644
 --- a/harness/src/gpu.rs
 +++ b/harness/src/gpu.rs
 @@ -120,7 +120,7 @@ impl FrameInfo {
@@ -11,7 +11,7 @@ index f1ed729..5e28874 100644
          let view_rel = Mat4::look_to_rh(Vec3::ZERO, fwd, up);
          let view_proj_rel = proj * view_rel;
          let view_proj = view_proj_rel * Mat4::from_translation(-cam.pos);
-@@ -189,6 +189,11 @@ pub struct FrameUniform {
+@@ -189,6 +189,14 @@ pub struct FrameUniform {
      pub weather: [f32; 4],
      pub forest: [[f32; 4]; 3],
      pub style: [u32; 4],
@@ -20,10 +20,13 @@ index f1ed729..5e28874 100644
 +    pub live: [f32; 4],
 +    pub sun_tint: [f32; 4],
 +    pub sky_tint: [f32; 4],
++    /// night-light-v1: the real sun the sky is drawn from while the moon is the light; w the moon
++    /// disc's brightness (0: none)
++    pub sky_sun: [f32; 4],
  }
  
  impl FrameUniform {
-@@ -200,7 +205,7 @@ impl FrameUniform {
+@@ -200,7 +208,7 @@ impl FrameUniform {
              cam_pos: v4(f.cam.pos, f.tan_half_fov),
              cam_right: v4(f.right, f.aspect),
              cam_up: v4(f.up, f.pixel_angle),
@@ -32,17 +35,18 @@ index f1ed729..5e28874 100644
              prev_cam_pos: v4(f.prev_pos, 0.0),
              sun_dir: v4(light.sun_dir, light.sun_intensity),
              params: [light.exposure, light.haze, forest_radius, terrain_half],
-@@ -210,6 +215,9 @@ impl FrameUniform {
+@@ -210,6 +218,10 @@ impl FrameUniform {
              weather: [0.0; 4],
              style: [0; 4],
              forest: [[0., 0., 0., 1.], [0., 0., 0., 1.], [0.; 4]],
 +            live: [0.0, 1.0, 0.0, 0.0],
 +            sun_tint: [1.0, 1.0, 1.0, 1.0],
 +            sky_tint: [1.0, 1.0, 1.0, 0.0],
++            sky_sun: [0.0; 4],
          }
      }
  }
-@@ -351,6 +359,10 @@ pub struct Ctx {
+@@ -351,6 +363,10 @@ pub struct Ctx {
      pub timer: Timer,
      pub light: Light,
      pub fov_y_deg: f32,
@@ -53,7 +57,7 @@ index f1ed729..5e28874 100644
  }
  
  impl Ctx {
-@@ -365,7 +377,9 @@ impl Ctx {
+@@ -365,7 +381,9 @@ impl Ctx {
      /// A shader module from WGSL source with shaders/common.wgsl in front of it: the `Frame`
      /// block's type, the sky, the haze, the plant lighting and the octahedral mappings.
      pub fn shader(&self, label: &str, source: &str) -> wgpu::ShaderModule {
@@ -65,7 +69,7 @@ index f1ed729..5e28874 100644
      }
  
 diff --git a/harness/src/lib.rs b/harness/src/lib.rs
-index 5ca1306..0d1fde0 100644
+index 5ca1306..037c08c 100644
 --- a/harness/src/lib.rs
 +++ b/harness/src/lib.rs
 @@ -8,6 +8,8 @@
@@ -81,7 +85,7 @@ index 5ca1306..0d1fde0 100644
      forest: [[f32; 4]; 3],
      via_look: bool,
      wet_ground: bool,
-+    live_light: [[f32; 4]; 3],
++    live_light: [[f32; 4]; 4],
  }
  
  /// The techniques built into this harness: a JSON list of { name, about }.
@@ -100,7 +104,7 @@ index 5ca1306..0d1fde0 100644
              forest: [[0., 0., 0., 1.], [0., 0., 0., 1.], [0.; 4]],
              via_look: false,
              wet_ground: false,
-+            live_light: [[0.0, 1.0, 0.0, 0.0], [1.0, 1.0, 1.0, 1.0], [1.0, 1.0, 1.0, 0.0]],
++            live_light: [[0.0, 1.0, 0.0, 0.0], [1.0, 1.0, 1.0, 1.0], [1.0, 1.0, 1.0, 0.0], [0.0; 4]],
          })
      }
  
@@ -116,7 +120,7 @@ index 5ca1306..0d1fde0 100644
          uniform.style[1] = u32::from(self.via_look);
          uniform.style[2] = u32::from(self.wet_ground);
          uniform.style[0] = u32::from(scene.has_widths());
-+        [uniform.live, uniform.sun_tint, uniform.sky_tint] = self.live_light;
++        [uniform.live, uniform.sun_tint, uniform.sky_tint, uniform.sky_sun] = self.live_light;
          self.ctx.queue.write_buffer(&self.ctx.frame_buffer, 0, bytemuck::bytes_of(&uniform));
  
          let screen = match self.surface.get_current_texture() {
@@ -143,7 +147,7 @@ index 5ca1306..0d1fde0 100644
          self.ctx.timer.read_back(pending, self.frame_index);
          self.ctx.queue.present(screen);
  
-@@ -510,6 +529,105 @@ impl Harness {
+@@ -510,6 +529,123 @@ impl Harness {
          self.ctx.timer.enabled()
      }
  
@@ -213,12 +217,30 @@ index 5ca1306..0d1fde0 100644
 +        let next = if on {
 +            [[finite(canopy_snow, 0.0).min(1.0), finite(sky_scale, 1.0), finite(weather, 0.0), 1.0],
 +             [finite(sun_r, 1.0), finite(sun_g, 1.0), finite(sun_b, 1.0), finite(sky_dome, 1.0).min(1.0)],
-+             [finite(sky_r, 1.0), finite(sky_g, 1.0), finite(sky_b, 1.0), finite(cloud_grey, 0.0).min(1.0)]]
++             [finite(sky_r, 1.0), finite(sky_g, 1.0), finite(sky_b, 1.0), finite(cloud_grey, 0.0).min(1.0)],
++             self.live_light[3]]
 +        } else {
-+            [[0.0, 1.0, 0.0, 0.0], [1.0, 1.0, 1.0, 1.0], [1.0, 1.0, 1.0, 0.0]]
++            [[0.0, 1.0, 0.0, 0.0], [1.0, 1.0, 1.0, 1.0], [1.0, 1.0, 1.0, 0.0], [0.0; 4]]
 +        };
 +        if next != self.live_light {
 +            self.live_light = next;
++            self.still = 0;
++        }
++    }
++
++    /// night-light-v1: while the moon is the light (`set_light` given its place), the real sun the
++    /// sky is drawn from (azimuth and elevation, degrees) and the moon disc's brightness; a brightness
++    /// of 0 ends the override. Call before `set_live_light`, which keeps it.
++    pub fn set_sky_sun(&mut self, azimuth_deg: f32, elevation_deg: f32, moon_disc: f32) {
++        let (az, el) = (azimuth_deg.to_radians(), elevation_deg.to_radians());
++        let next = if moon_disc.is_finite() && moon_disc > 0.0 && az.is_finite() && el.is_finite() {
++            let dir = glam::Vec3::new(el.cos() * az.sin(), el.sin(), -el.cos() * az.cos()).normalize();
++            [dir.x, dir.y, dir.z, moon_disc]
++        } else {
++            [0.0; 4]
++        };
++        if next != self.live_light[3] {
++            self.live_light[3] = next;
 +            self.still = 0;
 +        }
 +    }
@@ -249,7 +271,7 @@ index 5ca1306..0d1fde0 100644
      /// The technique's counters and the harness's own, as a JSON object.
      pub fn stats(&self) -> String {
          let mut items: Vec<(String, f64)> = Vec::new();
-@@ -522,6 +640,7 @@ impl Harness {
+@@ -522,6 +658,7 @@ impl Harness {
          if let Some((_, t)) = &self.technique {
              items.extend(t.stats());
          }
@@ -1446,10 +1468,10 @@ index 0000000..9bb6c20
 +    }
 +}
 diff --git a/harness/src/shaders/common.wgsl b/harness/src/shaders/common.wgsl
-index 054c1f5..7ac50cc 100644
+index 054c1f5..3387e85 100644
 --- a/harness/src/shaders/common.wgsl
 +++ b/harness/src/shaders/common.wgsl
-@@ -25,6 +25,44 @@ struct Frame {
+@@ -25,6 +25,53 @@ struct Frame {
      moss: vec4f,       // w = ground gain
      cut: vec4f,        // w = palette enabled
      style: vec4u,       // x: PGMaps scene, y: VIA convention, z: rain on bare ground
@@ -1457,6 +1479,15 @@ index 054c1f5..7ac50cc 100644
 +    live: vec4f,        // x snow on the crowns 0-1, y the sky's light scale, z weather on meshes (1 rain, 2 snowing), w 1 = on
 +    sun_tint: vec4f,    // rgb the sun's light multiplied by, w the sky dome's brightness at dusk and night
 +    sky_tint: vec4f,    // rgb the page's sky colour, w how far cloud greys the sky's light (0-1)
++    // night-light-v1: while the moon is the light (sun_dir points at it), xyz the real sun the sky is
++    // drawn from, w the moon disc's brightness (0: no override)
++    sky_sun: vec4f,
++}
++
++// The sun the sky is drawn from: the light's own, or the real sun while the moon lights the scene.
++fn sky_light_dir(frame: Frame) -> vec3f {
++    if (LIVE_LIGHT && frame.live.w > 0.5 && frame.sky_sun.w > 0.0) { return frame.sky_sun.xyz; }
++    return frame.sun_dir.xyz;
 +}
 +
 +const CANOPY_SNOW: vec3f = vec3f(0.80, 0.83, 0.86);
@@ -1494,7 +1525,7 @@ index 054c1f5..7ac50cc 100644
  }
  
  const PI: f32 = 3.14159265;
-@@ -107,7 +145,11 @@ fn frame_basis(f: vec3f) -> Basis {
+@@ -107,7 +154,11 @@ fn frame_basis(f: vec3f) -> Basis {
  fn frame_dir(cell: vec2f, n: f32) -> vec3f { return hemi_oct_decode(cell / (n - 1.0)); }
  
  // ---------------------------------------------------------------- sky, haze, tonemap
@@ -1507,24 +1538,45 @@ index 054c1f5..7ac50cc 100644
  
  fn cloud_fbm(p_in: vec2f) -> f32 {
      var p = p_in;
-@@ -153,12 +195,15 @@ fn sky_color(frame: Frame, d: vec3f) -> vec3f {
+@@ -124,7 +175,8 @@ fn cloud_fbm(p_in: vec2f) -> f32 {
+ // The forest scene's sky with its painted fair-weather cumulus (main.rgen skyColor with the
+ // volumetric clouds off: what a reference picture is taken with).
+ fn sky_color(frame: Frame, d: vec3f) -> vec3f {
+-    let L = frame.sun_dir.xyz;
++    var L = frame.sun_dir.xyz;
++    if (LIVE_LIGHT) { L = sky_light_dir(frame); }
+     let y = clamp(d.y, -1.0, 1.0);
+     let zenith = vec3f(0.045, 0.14, 0.46);
+     let horizon = vec3f(0.40, 0.56, 0.80);
+@@ -153,12 +205,25 @@ fn sky_color(frame: Frame, d: vec3f) -> vec3f {
              c += vec3f(60.0, 52.0, 40.0) * (1.0 - frame.weather.x);
          }
      }
-+    if (LIVE_LIGHT && frame.live.w > 0.5) { c = tint_sky(frame, c) * frame.sun_tint.w; }
++    if (LIVE_LIGHT && frame.live.w > 0.5) {
++        c = tint_sky(frame, c) * frame.sun_tint.w;
++        if (frame.sky_sun.w > 0.0) {
++            // the moon's disc and a faint halo, in its own colour, dimmed by cloud
++            let m = max(dot(d, frame.sun_dir.xyz), 0.0);
++            let disc = select(0.0, 1.0, m > 0.99996) + 0.04 * pow(m, 600.0) + 0.006 * pow(m, 40.0);
++            c += frame.sun_tint.rgb * vec3f(1.0, 0.92, 0.8) * frame.sky_sun.w * disc * (1.0 - frame.weather.x);
++        }
++    }
      return c;
  }
  
  fn haze_color(frame: Frame, d: vec3f) -> vec3f {
-     let s = max(dot(d, frame.sun_dir.xyz), 0.0);
+-    let s = max(dot(d, frame.sun_dir.xyz), 0.0);
 -    return vec3f(0.47, 0.58, 0.72) * 0.95 + vec3f(1.0, 0.85, 0.62) * (0.10 * pow(s, 4.0) + 0.25 * pow(s, 24.0));
++    var L = frame.sun_dir.xyz;
++    if (LIVE_LIGHT) { L = sky_light_dir(frame); }
++    let s = max(dot(d, L), 0.0);
 +    var c = vec3f(0.47, 0.58, 0.72) * 0.95 + vec3f(1.0, 0.85, 0.62) * (0.10 * pow(s, 4.0) + 0.25 * pow(s, 24.0));
 +    if (LIVE_LIGHT && frame.live.w > 0.5) { c = tint_sky(frame, c) * frame.live.y; }
 +    return c;
  }
  
  // Aerial perspective over a surface `t` metres away along `d`: every lit surface ends with this.
-@@ -266,6 +311,12 @@ fn shade_plant(frame: Frame, tx: Texel, look: PlantLook, sun_vis: f32, d: vec3f,
+@@ -266,6 +331,12 @@ fn shade_plant(frame: Frame, tx: Texel, look: PlantLook, sun_vis: f32, d: vec3f,
      let spread = clamp(tx.vis.y, 0.2, 1.0);
      // (an impostor's normal faces the viewer: main.rgen)
      let n_dir = select(tx.normal, -tx.normal, dot(tx.normal, d) > 0.0);
@@ -1537,7 +1589,7 @@ index 054c1f5..7ac50cc 100644
      let n = select(n_dir * spread, n_dir, foliage_only);
      let sky_vis = clamp(tx.vis.x + (2.0 / 3.0) * (tx.vis.z - 0.5) * 3.0, 0.0, 1.0);
      let ao = tx.albedo_ao.a * mix(0.7, 1.0, sky_vis);
-@@ -289,7 +340,8 @@ fn shade_plant(frame: Frame, tx: Texel, look: PlantLook, sun_vis: f32, d: vec3f,
+@@ -289,7 +360,8 @@ fn shade_plant(frame: Frame, tx: Texel, look: PlantLook, sun_vis: f32, d: vec3f,
      }
      let sky_up = vec3f(0.13, 0.20, 0.36);
      let ground = vec3f(0.05, 0.06, 0.035);

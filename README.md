@@ -117,11 +117,11 @@ Stats echo the effective settings and always report the final stationary sample 
 ### Live scenes
 
 The worker also advertises `live-frames-v1`, `scene-meshes-v1`, `snow-runs-v1`, `frame-points-v1`,
-`ground-marks-v1`, `mesh-shapes-v1`, `canopy-snow-v1`, `light-colour-v1` and `auto-exposure-v1` (PGMaps
+`ground-marks-v1`, `mesh-shapes-v1`, `canopy-snow-v1`, `light-colour-v1`, `auto-exposure-v1` and `night-light-v1` (PGMaps
 `docs/engine-live-scenes.md`): a page sends `pgmaps-frame` for each picture (camera, moving parts,
 points, marks pressed into the ground, new shapes), `pgmaps-meshes` for its own solid meshes,
-optionally `snowRuns` in the scene package, and `canopySnow`, `sunColour`, `skyColour` and
-`exposure: 'auto'` in `pgmaps-environment`. Each frame is drawn once at full size and answered with `pgmaps-engine-frame { id, ms }`.
+optionally `snowRuns` in the scene package, and `canopySnow`, `sunColour`, `skyColour`,
+`exposure: 'auto'` and `nightLight` in `pgmaps-environment`. Each frame is drawn once at full size and answered with `pgmaps-engine-frame { id, ms }`.
 The handling is in `overlay/pgmaps/live.mjs`, the drawing in `patches/0011-pgmaps-live-scenes.patch`;
 `overlay/pgmaps/README.md` ("Live scenes") describes both. With none of these messages a road view
 draws exactly as before.

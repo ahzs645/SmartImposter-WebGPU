@@ -272,6 +272,17 @@ true })` in `scene.mjs`, `liveLight` in `live.mjs`):
     than a mid-grey key (0.37) is raised towards it, smoothly, at most 3 times with the sun 2° to 5°
     up, less towards 8° and the horizon, never at 8° or higher nor below the horizon, and never
     lowered. A view lying in the long shadows of a low sun is so shown in daylight.
+- `nightLight` (`night-light-v1`): the moon takes over the scene's one directional light as the sun
+  goes down (the sun gives none below the horizon), fading in from the horizon to 6° under, so it
+  lights and shadows everything the sun would: ground, trees and their snow, meshes, moving parts,
+  marks lit from its side, puffs and falling snow, with the traced tree shadows and the mesh shadow
+  map. It lights in its own cool blue-white; the page's sun colour stays on the sun. The sky is still
+  drawn from the real sun (dark), with the moon's disc and a faint halo. Its light is set through the
+  display tonemap at the exposure in force: at strength 1 on a clear night moonlit level snow (the moon
+  at 35°) is shown at luma 0.27 and snow in its shadow, lit by the moonlit sky, at 0.11; strength
+  scales the light itself (a weak moon is darker still), and cloud takes the direct moon away
+  (cloudCover², as for the sun) and leaves a shadowless glow showing the snow at 0.16. A moon below
+  the horizon lights only the sky. Without `nightLight` the night is as before.
 - Rain darkens meshes and makes them glossier, as it darkens bare ground; falling snow whitens their
   upward faces.
 - Falling snow and rain are the engine's own (`shaders/live_precip.wgsl`): 12,000 flakes or 7,000

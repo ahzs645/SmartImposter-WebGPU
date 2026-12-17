@@ -26,8 +26,8 @@
     }
   ],
   "composition": {
-    "expectedTree": "2bea9cf0d2914a305c41764064d5259965ae5583",
-    "inputsSha256": "7dd470fe30e74765dd1d1358e659d0b06dff05f184a5486cf737010d5eddb372",
+    "expectedTree": "89b6ee05b0454a4889db1fae1c7d770993b833c1",
+    "inputsSha256": "2bd70dd2d637a3807211d3b42f270e553ca9e3a1eebaeae81ea06d204025a8aa",
     "commitIdentity": {
       "name": "Integration Builder",
       "email": "noreply@local.invalid",
@@ -200,9 +200,9 @@
     },
     {
       "file": "patches/0011-pgmaps-live-scenes.patch",
-      "purpose": "Draw PGMaps live scenes (live-frames-v1, scene-meshes-v1, frame-points-v1, snow-runs-v1, ground-marks-v1, mesh-shapes-v1, canopy-snow-v1, light-colour-v1; the light meter for auto-exposure-v1): page meshes (reshaped ones too) written into the forest G-buffer and lit, shadowed and hazed by its lighting pass, moving parts placed from each frame and given same-pixel temporal history, a sun shadow map of the meshes round the eye, soft points over the resolved picture, a groomed-snow mask with fine grooves, a height map of ground marks round the eye, falling snow and rain round the eye, snow on the crowns, sun and sky colours and the live light (night, cloud, rain on meshes), and a nearer near plane when a frame asks for one. The live light is compiled in only while used, so road-view shaders are unchanged; nothing runs until a page sends live data.",
+      "purpose": "Draw PGMaps live scenes (live-frames-v1, scene-meshes-v1, frame-points-v1, snow-runs-v1, ground-marks-v1, mesh-shapes-v1, canopy-snow-v1, light-colour-v1; the light meter for auto-exposure-v1; the sky drawn from the sun while the moon of night-light-v1 is the light): page meshes (reshaped ones too) written into the forest G-buffer and lit, shadowed and hazed by its lighting pass, moving parts placed from each frame and given same-pixel temporal history, a sun shadow map of the meshes round the eye, soft points over the resolved picture, a groomed-snow mask with fine grooves, a height map of ground marks round the eye, falling snow and rain round the eye, snow on the crowns, sun and sky colours and the live light (night, cloud, rain on meshes), and a nearer near plane when a frame asks for one. The live light is compiled in only while used, so road-view shaders are unchanged; nothing runs until a page sends live data.",
       "removeWhen": "Upstream offers host-supplied meshes, per-frame dynamic transforms, particles and surface masks in its combined renderer, or the integration moves these passes into an owned renderer module outside the patch series.",
-      "sha256": "ddce79b3c7ddf10eb85fc39fb262958087c62194fede09a173ae92e9777860d2",
+      "sha256": "4d977dc322adbad617dfbf6267f5ad12ce7a1c1748c7e32e6cc83ca671ae3ab0",
       "paths": [
         "harness/src/gpu.rs",
         "harness/src/lib.rs",
@@ -243,8 +243,8 @@
       "file": "overlay/pgmaps/README.md",
       "target": "pgmaps/README.md",
       "mode": "100644",
-      "sha256": "c9f6e9c36451373375036d3e8d6d68a3e06669a19f9b19d269b8f77eac5895fb",
-      "blob": "86e010ac504e28c64ea6d1fbefa9ae021a56acf2",
+      "sha256": "417e6dcb4f7d8785c58baf1a95e50dae93ec396c59699d0eae9fd4efc41ba266",
+      "blob": "eb3d990966135e16d1991b7033a65379a03f0449",
       "bootstrapSourceUrl": "https://github.com/ahzs645/SmartImposter-WebGPU/blob/19e2a3a70dec8f2d46e327bfc4c68c15e039cb28/pgmaps/README.md"
     },
     {
@@ -298,30 +298,30 @@
       "file": "overlay/pgmaps/live.mjs",
       "target": "pgmaps/live.mjs",
       "mode": "100644",
-      "sha256": "ccb385e7d116de362e33004301517bf397b13882780b571c56b8e874f857ab66",
-      "blob": "98b890f51c14e24e3f33c5604e4aefd3b940cbc1"
+      "sha256": "541ec5afd9deb3bffbbf9dfab548b921e6553de6a26250d5b830759ff9972890",
+      "blob": "2885112e33071857f0689b4121807ac067bbbe74"
     },
     {
       "file": "overlay/pgmaps/live.test.mjs",
       "target": "pgmaps/live.test.mjs",
       "mode": "100644",
-      "sha256": "03486a9d56095d47e03097ecba6c7674f7db253d8298d0ac459ce8bfce8ff1ab",
-      "blob": "c73d66e7422602c4cf42393d31dbb41d045f13f9"
+      "sha256": "56da09f20223f47b552c3ee02219621964d666ca7176dce7237c40b758fa26c2",
+      "blob": "4bac7b69bc01aa8ae85b24be19f71bb0a1102220"
     },
     {
       "file": "overlay/pgmaps/pgmaps-engine.js",
       "target": "pgmaps/pgmaps-engine.js",
       "mode": "100644",
-      "sha256": "c36ccdacb95d3f8dd98f877c92a7bc46426ed1b62eea66d30cc52989631bbc34",
-      "blob": "f6893831400c15c5ddffa1b32802a0f5277944b4",
+      "sha256": "fe9a8cda6c1066567c17f98deccb7b0453c860925c0821b0e5fdb50e6b42cde6",
+      "blob": "c2b160f5f454e70b3f3732b46afe24644f950c49",
       "bootstrapSourceUrl": "https://github.com/ahzs645/SmartImposter-WebGPU/blob/19e2a3a70dec8f2d46e327bfc4c68c15e039cb28/pgmaps/pgmaps-engine.js"
     },
     {
       "file": "overlay/pgmaps/scene.mjs",
       "target": "pgmaps/scene.mjs",
       "mode": "100644",
-      "sha256": "41f4e6281025592d45ac61aa1e10a08b215d3eee2319181daedc8a5fc793ff9d",
-      "blob": "119d23a56d954d60ef6c9e0387428a70a7c54a44",
+      "sha256": "6f6e458fc1648e9c21d14557870a6114c5c9c007a48ad0ce37876a9a1a7751a0",
+      "blob": "3c3eb67165284a4175c77feef47dd9e1d4726ac7",
       "bootstrapSourceUrl": "https://github.com/ahzs645/SmartImposter-WebGPU/blob/19e2a3a70dec8f2d46e327bfc4c68c15e039cb28/pgmaps/scene.mjs"
     },
     {
