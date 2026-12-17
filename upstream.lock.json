@@ -190,9 +190,9 @@
     },
     {
       "file": "patches/0011-pgmaps-live-scenes.patch",
-      "purpose": "Draw PGMaps live scenes (live-frames-v1, scene-meshes-v1, frame-points-v1, snow-runs-v1, ground-marks-v1, mesh-shapes-v1, canopy-snow-v1, light-colour-v1; the light meter for auto-exposure-v1; the sky drawn from the sun while the moon of night-light-v1 is the light): page meshes (reshaped ones too) written into the forest G-buffer and lit, shadowed and hazed by its lighting pass, moving parts placed from each frame and given same-pixel temporal history, a sun shadow map of the meshes round the eye, soft points over the resolved picture, a groomed-snow mask with fine grooves, a height map of ground marks round the eye, falling snow and rain round the eye, snow on the crowns, sun and sky colours and the live light (night, cloud, rain on meshes), and a nearer near plane when a frame asks for one. The live light is compiled in only while used, so road-view shaders are unchanged; nothing runs until a page sends live data.",
+      "purpose": "Draw PGMaps live scenes (live-frames-v1, scene-meshes-v1, frame-points-v1, snow-runs-v1, ground-marks-v1, mesh-shapes-v1, canopy-snow-v1, light-colour-v1; the light meter for auto-exposure-v1; the sky drawn from the sun while the moon of night-light-v1 is the light): page meshes (reshaped ones too) written into the forest G-buffer and lit, shadowed and hazed by its lighting pass, moving parts placed from each frame and given same-pixel temporal history, a sun shadow map of the meshes round the eye, soft points over the resolved picture, a groomed-snow mask with fine grooves, a height map of ground marks round the eye, falling snow and rain round the eye, snow on the crowns, sun and sky colours and the live light (night, cloud, rain on meshes, their undersides lit by the light on the snow below), and a nearer near plane when a frame asks for one. The live light is compiled in only while used, so road-view shaders are unchanged; nothing runs until a page sends live data.",
       "removeWhen": "Upstream offers host-supplied meshes, per-frame dynamic transforms, particles and surface masks in its combined renderer, or the integration moves these passes into an owned renderer module outside the patch series.",
-      "sha256": "4d977dc322adbad617dfbf6267f5ad12ce7a1c1748c7e32e6cc83ca671ae3ab0",
+      "sha256": "f89e9e3dd6c6465f826795bf9ecd8aabc6b79ce33159375ead3e0250794519f7",
       "paths": [
         "harness/src/gpu.rs",
         "harness/src/lib.rs",
@@ -233,8 +233,8 @@
       "file": "overlay/pgmaps/README.md",
       "target": "pgmaps/README.md",
       "mode": "100644",
-      "sha256": "417e6dcb4f7d8785c58baf1a95e50dae93ec396c59699d0eae9fd4efc41ba266",
-      "blob": "eb3d990966135e16d1991b7033a65379a03f0449",
+      "sha256": "231e7f5bfd7300c348c9f0663c6ee4ffbe6e083bcf03dce245ff5642d5fe3e71",
+      "blob": "85eaf3fdfd2bbbd8a842a2ecd03d047fd58d1f3c",
       "bootstrapSourceUrl": "https://github.com/ahzs645/SmartImposter-WebGPU/blob/19e2a3a70dec8f2d46e327bfc4c68c15e039cb28/pgmaps/README.md"
     },
     {
@@ -295,8 +295,8 @@
       "file": "overlay/pgmaps/live.test.mjs",
       "target": "pgmaps/live.test.mjs",
       "mode": "100644",
-      "sha256": "56da09f20223f47b552c3ee02219621964d666ca7176dce7237c40b758fa26c2",
-      "blob": "4bac7b69bc01aa8ae85b24be19f71bb0a1102220"
+      "sha256": "816a5c491d093f0af9315dabc1d3bb02ecd27201ea888ca0d78414d43df6493d",
+      "blob": "39c5fd7708815ae20828ba25198da5fc4b82bbd2"
     },
     {
       "file": "overlay/pgmaps/pgmaps-engine.js",
@@ -310,8 +310,8 @@
       "file": "overlay/pgmaps/scene.mjs",
       "target": "pgmaps/scene.mjs",
       "mode": "100644",
-      "sha256": "6f6e458fc1648e9c21d14557870a6114c5c9c007a48ad0ce37876a9a1a7751a0",
-      "blob": "3c3eb67165284a4175c77feef47dd9e1d4726ac7",
+      "sha256": "23f96ccad76f22a571a4cf1210edcb6dfb4121b4ed487d8b130f5faef4d630a5",
+      "blob": "14e2a4ab2e12e5d292608edd85b78e742ee0fe32",
       "bootstrapSourceUrl": "https://github.com/ahzs645/SmartImposter-WebGPU/blob/19e2a3a70dec8f2d46e327bfc4c68c15e039cb28/pgmaps/scene.mjs"
     },
     {
@@ -351,8 +351,8 @@
     "unchangedOmittedSubtrees": "Validated by pinned Git tree identity; unrelated benchmark/media bytes are not downloaded."
   },
   "composition": {
-    "expectedTree": "89b6ee05b0454a4889db1fae1c7d770993b833c1",
-    "inputsSha256": "2bd70dd2d637a3807211d3b42f270e553ca9e3a1eebaeae81ea06d204025a8aa",
+    "expectedTree": "db5a55be34cc6e9daa516d9e451e058ab029a5b3",
+    "inputsSha256": "9bada1c1e1455ed6d5f152982ccc6d71ca04df7e7d6b72e5b1b9de54e58a8730",
     "commitIdentity": {
       "name": "Integration Builder",
       "email": "noreply@local.invalid",

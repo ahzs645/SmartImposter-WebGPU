@@ -148,19 +148,26 @@ function liveSun(drawnElevation, cloud) {
   return clearSun * smooth(clamp((drawnElevation + 1) / 4, 0, 1)) * (1 - cloud * cloud)
 }
 
-// night-light-v1: the moon takes over the scene's one directional light as the sun goes down (the
-// sun gives none below the horizon), fading in from 0 to MOON_FULL_BELOW degrees under. Its light is
-// set through the display: moonlit level snow (the moon at MOON_REFERENCE_DEGREES) and snow in its
-// shadow, lit by the moonlit sky, are shown at these lumas at strength 1 on a clear night, whatever
-// the exposure in force; under full cloud the direct moon goes and the glow shows the snow at
-// MOON_GLOW_LUMA. Strength and cloud scale the light itself, so a weak moon is darker still.
-const MOON_FULL_BELOW = 6
-const MOON_REFERENCE_DEGREES = 35
+// night-light-v1: the moon takes over the scene's one directional light once the sun is down (the
+// sun gives none below the horizon; the moon is all in by MOON_FULL_BELOW degrees under). Its light
+// is set through the display, as an eye used to the dark sees a moonlit night: moonlit level snow
+// (metered with the moon where it is, or MOON_METERED_FROM degrees up if it is lower, so a moon
+// climbing through the evening does not make the night brighten again) a soft blue-grey, clearly the brightest thing in the view,
+// snow in its shadow lit by the moonlit sky well under it, the trees dark against both and the sky
+// darker still; under full cloud the direct moon goes and a shadowless glow shows the snow at
+// MOON_GLOW_LUMA. These are the lumas at strength 1, whatever the exposure in force; a weaker moon
+// shows them in proportion (0.3 about a third). The moon only tops the light up to them: twilight
+// that still shows the snow brighter keeps its own light, so dusk falls to the moonlit night
+// without dipping under it, and the moon's share grows as the twilight goes.
+const MOON_FULL_BELOW = 1
+const MOON_METERED_FROM = 20
 const MOON_COLOUR = [0.7, 0.82, 1]
 const SUN_COLOUR = [1, 0.92, 0.8]   // common.wgsl sun_color
-const MOON_SNOW_LUMA = 0.27
-const MOON_SHADE_LUMA = 0.11
-const MOON_GLOW_LUMA = 0.16
+const MOON_SNOW_LUMA = 0.57
+const MOON_SHADE_LUMA = 0.26
+const MOON_GLOW_LUMA = 0.29
+// the moonlit sky dome (on the night's SKY_DOME_FLOOR): dark blue, the moon's disc bright in it
+const MOON_DOME = 0.06
 export function nightLightOf(value) {
   if (!value || typeof value !== 'object') return null
   const { elevationDegrees, azimuthDegrees, strength } = value
@@ -238,20 +245,19 @@ export function lightFor(env = {}, { live = false } = {}) {
     const settled = exposure / 2 ** (finite(env.exposureStops) ? env.exposureStops : 0)
     const skyTint = tint(env.skyColour)
     const skyOnSnow = SKY_UP.map((c, i) => SNOW_ALBEDO * c * skyTint[i] * (1 + (OVERCAST_SKY_TINT[i] - 1) * grey))
-    // the moonlit sky's light: snow in the moon's shadow (under cloud, all of it) readable but dim
-    const glow = scaleShowing(skyOnSnow.map((c) => c * sky.skyScale), skyOnSnow, settled,
-      MOON_SHADE_LUMA + (MOON_GLOW_LUMA - MOON_SHADE_LUMA) * grey)
-    // the moon itself, on level snow, as it would light it from MOON_REFERENCE_DEGREES
-    const onSnow = MOON_COLOUR.map((c) => SNOW_ALBEDO * c / Math.PI * Math.sin(MOON_REFERENCE_DEGREES * Math.PI / 180))
-    const full = scaleShowing(skyOnSnow.map((c) => c * (sky.skyScale + glow)), onSnow, settled, MOON_SNOW_LUMA)
-    sky = { ...sky, skyScale: sky.skyScale + glow * strength, skyDome: Math.min(1, sky.skyDome + 0.5 * strength * (1 - grey)) }
-    moon = { strength, up: night.elevationDegrees > 0, tint: MOON_COLOUR.map((c, i) => c / SUN_COLOUR[i]), disc: strength * (1 - grey) }
-    if (moon.up) {
-      directional = { azimuth: night.azimuthDegrees, elevation: night.elevationDegrees }
-      intensity = full * strength * (1 - grey)
-    } else {
-      intensity = 0
-    }
+    // the moonlit sky's light: snow in the moon's shadow (under cloud, all of it), topped up to its luma
+    const shade = strength * (MOON_SHADE_LUMA + (MOON_GLOW_LUMA - MOON_SHADE_LUMA) * grey)
+    const glow = scaleShowing(skyOnSnow.map((c) => c * sky.skyScale), skyOnSnow, settled, shade)
+    const up = night.elevationDegrees > 0
+    // the moon itself, on level snow; cloud takes it away, leaving the glow
+    const metered = Math.max(night.elevationDegrees, MOON_METERED_FROM)
+    const onSnow = MOON_COLOUR.map((c) => SNOW_ALBEDO * c / Math.PI * Math.sin(metered * Math.PI / 180))
+    const lit = shade + (strength * MOON_SNOW_LUMA - shade) * (1 - grey)
+    const full = up && grey < 1 ? scaleShowing(skyOnSnow.map((c) => c * (sky.skyScale + glow)), onSnow, settled, lit) : 0
+    sky = { ...sky, skyScale: sky.skyScale + glow, skyDome: Math.max(sky.skyDome, SKY_DOME_FLOOR + MOON_DOME * strength * (1 - grey)) }
+    moon = { strength, up, tint: MOON_COLOUR.map((c, i) => c / SUN_COLOUR[i]), disc: strength * (1 - grey) }
+    intensity = full
+    if (up) directional = { azimuth: night.azimuthDegrees, elevation: night.elevationDegrees }
   }
   const sun = { elevation: asked.elevationDegrees, azimuth: asked.azimuthDegrees, drawnElevation, drawnAzimuth: asked.azimuthDegrees, exposure }
   return {

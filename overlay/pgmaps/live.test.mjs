@@ -345,20 +345,30 @@ test('nightLight is read and bounded', () => {
   assert.equal(nightLightOf('moon'), null)
 })
 
-test('the moon takes over through twilight, casts the light at strength and fades under cloud', () => {
+// the display luma of level snow lit by the sky and the moon (`moonElevation`), and of snow in the moon's shadow
+const aces = (x) => Math.min(1, Math.max(0, (x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14)))
+function snowLumas(l, { skyColour = [1, 1, 1], moonElevation = 35, cloud = 0 } = {}) {
+  const grey = [1.45, 1, 0.6].map((v) => 1 + (v - 1) * cloud * cloud)
+  const shown = (moon) => {
+    const c = [0.13, 0.2, 0.36].map((v, i) => aces(0.75 * (v * skyColour[i] * grey[i] * l.live.skyScale
+      + moon * [0.7, 0.82, 1][i] * l.intensity / Math.PI * Math.sin(moonElevation * Math.PI / 180)) * l.exposure) ** (1 / 2.2))
+    return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+  }
+  return { lit: shown(l.moon?.up ? 1 : 0), shade: shown(0) }
+}
+
+test('the moon takes over once the sun is down, casts the light at strength and fades under cloud', () => {
   const day = lightFor(moonAt(10), { live: true })
   assert.equal(day.moon, undefined, 'nothing while the sun is up')
   assert.deepEqual(day.light, { azimuth: 300, elevation: 10 })
+  assert.equal(lightFor(moonAt(0), { live: true }).moon, undefined, 'nor with the sun on the horizon')
   const night = lightFor(moonAt(-30), { live: true })
   assert(night.moon.up && night.intensity > 0)
   assert.deepEqual(night.light, { azimuth: 170, elevation: 35 }, 'the light comes from the moon')
-  assert.equal(night.moon.strength, 1, 'all of it with the sun 6 degrees under')
-  assert.equal(lightFor(moonAt(-6), { live: true }).moon.strength, 1)
-  assert(Math.abs(lightFor(moonAt(-3), { live: true }).moon.strength - 0.5) < 1e-9, 'half way through the fade')
-  const weak = lightFor(moonAt(-30, { nightLight: { elevationDegrees: 35, azimuthDegrees: 170, strength: 0.3 } }), { live: true })
-  assert(Math.abs(weak.intensity - 0.3 * night.intensity) < 1e-9, 'strength scales the light')
-  assert(weak.live.skyScale < night.live.skyScale)
-  // under cloud: no moon shadows, a faint glow instead
+  assert.equal(night.moon.strength, 1)
+  assert.equal(lightFor(moonAt(-6), { live: true }).moon.strength, 1, 'all of it with the sun 6 degrees under')
+  assert(Math.abs(lightFor(moonAt(-0.5), { live: true }).moon.strength - 0.5) < 1e-9, 'half way in, just under the horizon')
+  // under cloud: no moon shadows, a glow instead
   const cloudy = lightFor(moonAt(-30, { weather: 'overcast', cloudCover: 1 }), { live: true })
   assert.equal(cloudy.intensity, 0)
   assert.equal(cloudy.moon.disc, 0)
@@ -371,13 +381,41 @@ test('the moon takes over through twilight, casts the light at strength and fade
   // its own cool colour while it lights the scene; the page's colours stay on the sun
   const tinted = liveLight({ ...moonAt(-30), sunColour: [1, 0.5, 0.2] }, night, true)
   assert(tinted.sun[2] > tinted.sun[0], 'blue-white')
-  // moonlit level snow is shown dark but readable, whatever the exposure in force
-  const aces = (x) => Math.min(1, Math.max(0, (x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14)))
-  for (const extra of [{}, { skyColour: [0.55, 0.65, 1] }]) {
-    const l = lightFor(moonAt(-30, extra), { live: true })
-    const tint = extra.skyColour ?? [1, 1, 1]
-    const c = [0.13, 0.2, 0.36].map((v, i) => aces(0.75 * (v * tint[i] * l.live.skyScale + [0.7, 0.82, 1][i] * l.intensity / Math.PI * Math.sin(35 * Math.PI / 180)) * l.exposure) ** (1 / 2.2))
-    const luma = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
-    assert(Math.abs(luma - 0.27) < 0.01, `moonlit snow ${luma}`)
+})
+
+test('a moonlit night shows its snow at set lumas, in proportion to the strength, whatever the moon height or sky colour', () => {
+  for (const skyColour of [[1, 1, 1], [0.55, 0.65, 1]]) {
+    for (const moonElevation of [25, 35, 44, 60]) {
+      const nightLight = { elevationDegrees: moonElevation, azimuthDegrees: 170, strength: 1 }
+      const full = snowLumas(lightFor(moonAt(-30, { skyColour, nightLight }), { live: true }), { skyColour, moonElevation })
+      assert(Math.abs(full.lit - 0.57) < 0.01, `moonlit snow ${full.lit}`)
+      assert(Math.abs(full.shade - 0.26) < 0.01, `snow in the moon's shadow ${full.shade}`)
+      // the page's moon (0.85): moonlit snow about 125 of 255, its shadow about 55
+      const page = snowLumas(lightFor(moonAt(-30, { skyColour, nightLight: { ...nightLight, strength: 0.85 } }), { live: true }), { skyColour, moonElevation })
+      assert(Math.abs(page.lit * 255 - 123) < 3 && Math.abs(page.shade * 255 - 56) < 3, JSON.stringify(page))
+      const weak = snowLumas(lightFor(moonAt(-30, { skyColour, nightLight: { ...nightLight, strength: 0.3 } }), { live: true }), { skyColour, moonElevation })
+      assert(Math.abs(weak.lit / full.lit - 0.3) < 0.02, `a weak moon shows the snow in proportion: ${weak.lit / full.lit}`)
+    }
+    // full cloud: a shadowless glow, brighter than the clear night's shade
+    const cloudy = snowLumas(lightFor(moonAt(-30, { skyColour, weather: 'overcast', cloudCover: 1, nightLight: { elevationDegrees: 44, azimuthDegrees: 170, strength: 0.85 } }), { live: true }), { skyColour, moonElevation: 44, cloud: 1 })
+    assert(Math.abs(cloudy.lit - cloudy.shade) < 1e-6 && Math.abs(cloudy.lit * 255 - 63) < 3, JSON.stringify(cloudy))
   }
+  // a moon lower than 20 degrees is metered as if 20 degrees up
+  const low = lightFor(moonAt(-30, { nightLight: { elevationDegrees: 10, azimuthDegrees: 170, strength: 1 } }), { live: true })
+  assert(Math.abs(snowLumas(low, { moonElevation: 20 }).lit - 0.57) < 0.01)
+})
+
+test('twilight falls to the moonlit night without dipping under it', () => {
+  let last = Infinity
+  const night = snowLumas(lightFor(moonAt(-30), { live: true }))
+  for (let sun = 0; sun >= -30; sun -= 0.5) {
+    const l = lightFor(moonAt(sun), { live: true })
+    const { lit, shade } = snowLumas(l)
+    assert(lit <= last + 1e-6, `brightness rises at ${sun}`)
+    assert(lit >= night.lit - 1e-3 && shade >= night.shade - 1e-3, `under the moonlit night at ${sun}`)
+    if (sun <= -9) assert(Math.abs(lit - night.lit) < 0.01, `at the night's level by -9 (${sun})`)
+    last = lit
+  }
+  // twilight brighter than the moon keeps its own light: the moon adds none at -1
+  assert.equal(lightFor(moonAt(-1), { live: true }).intensity, 0)
 })

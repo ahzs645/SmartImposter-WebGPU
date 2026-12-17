@@ -2122,10 +2122,10 @@ index 3b70f89..344d3bf 100644
          } else {
 diff --git a/harness/src/techniques/forest/live_light.wgsl b/harness/src/techniques/forest/live_light.wgsl
 new file mode 100644
-index 0000000..5d49b98
+index 0000000..c10aebe
 --- /dev/null
 +++ b/harness/src/techniques/forest/live_light.wgsl
-@@ -0,0 +1,238 @@
+@@ -0,0 +1,248 @@
 +// Technique "forest", the lighting pass's part for live scenes (live_scene.rs): the page's meshes
 +// (KIND_LIVE in the G-buffer), the sun shadow map of those meshes round the eye, and groomed
 +// snow. Every function here returns its input unchanged while `live.flags` is zero, which is how
@@ -2149,6 +2149,10 @@ index 0000000..5d49b98
 +@group(3) @binding(6) var marks_sampler: sampler;
 +
 +const KIND_LIVE: u32 = 3u;
++// The share of the light on the snow below a live mesh that reaches its undersides (the snow's
++// albedo, less the mesh's own shadow and what it hides of the ground): set so that a clear day's
++// meshes are lit as they were by a fixed snow bounce, and they now follow the snow's light.
++const LIVE_SNOW_BOUNCE: f32 = 0.33;
 +
 +// The share of the sun the live meshes leave at `world` (1 outside the map or without one).
 +fn live_sun(world: vec3f, n: vec3f) -> f32 {
@@ -2351,11 +2355,17 @@ index 0000000..5d49b98
 +        let G = ndl / (ndl * (1.0 - k) + k) * n_v / (n_v * (1.0 - k) + k);
 +        direct += E * (D * F * G / (4.0 * n_v)) * sun;
 +    }
-+    let sky_up = vec3f(0.13, 0.20, 0.36);
++    var sky_up = vec3f(0.13, 0.20, 0.36);
 +    // the ground below lights the undersides: brighter over snow
-+    let below = mix(vec3f(0.05, 0.06, 0.035), vec3f(0.24, 0.26, 0.29), frame.weather.y);
-+    var ambient = mix(below, sky_up, n.y * 0.5 + 0.5);
-+    if (LIVE_LIGHT && frame.live.w > 0.5) { ambient *= sky_light_scale(frame); }
++    var below = mix(vec3f(0.05, 0.06, 0.035), vec3f(0.24, 0.26, 0.29), frame.weather.y);
++    if (LIVE_LIGHT && frame.live.w > 0.5) {
++        // the light the snow beside it takes, in that light's colour: the sun or moon on level snow
++        // and the sky's light, whatever the hour or the cloud; bare ground as the ground's own sky light
++        sky_up *= sky_light_scale(frame);
++        let snow = LIVE_SNOW_BOUNCE * (E / PI * max(L.y, 0.0) + sky_up);
++        below = mix(vec3f(0.05, 0.06, 0.035) * sky_light_scale(frame), snow, frame.weather.y);
++    }
++    let ambient = mix(below, sky_up, n.y * 0.5 + 0.5);
 +    var col = direct + albedo * ambient;
 +    if (frame.counters.w != 0u) {
 +        return vec4f(debug_view(frame, n, albedo, 1.0, sun, col), 1.0);
