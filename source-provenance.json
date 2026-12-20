@@ -26,8 +26,8 @@
     }
   ],
   "composition": {
-    "expectedTree": "878dc3c73ecd9feab3b20c17ef49f85bc1d8af7d",
-    "inputsSha256": "019bd2691a7968d14f34319727a584223a71d4e6ba65f792427e5fe3e399a147",
+    "expectedTree": "83ad498ddcd7835d930e0c166863618bc430d213",
+    "inputsSha256": "1c745ae00e50f4f6f9a19523abfa57d6137bd01190648fa7d2a9a34d58972cae",
     "commitIdentity": {
       "name": "Integration Builder",
       "email": "noreply@local.invalid",
@@ -236,6 +236,18 @@
         "harness/src/techniques/forest/near.rs",
         "harness/src/techniques/near/temporal.wgsl"
       ]
+    },
+    {
+      "file": "patches/0013-portable-atlases.patch",
+      "purpose": "Use the same tree packs on WebGPU adapters without BC compression, decoding one mip at a time and keeping the corresponding frame bounds.",
+      "removeWhen": "Upstream supports baked BC atlases on adapters without the BC texture feature.",
+      "sha256": "5576f04379236b63cb850ce00b5e40fdb8c91b0f1092cb45764cb52049ca4a0d",
+      "paths": [
+        "harness/src/atlas.rs",
+        "harness/src/blocks.rs",
+        "harness/src/lib.rs",
+        "harness/src/techniques/tm_march.rs"
+      ]
     }
   ],
   "overlay": [
@@ -259,8 +271,8 @@
       "file": "overlay/pgmaps/README.md",
       "target": "pgmaps/README.md",
       "mode": "100644",
-      "sha256": "231e7f5bfd7300c348c9f0663c6ee4ffbe6e083bcf03dce245ff5642d5fe3e71",
-      "blob": "85eaf3fdfd2bbbd8a842a2ecd03d047fd58d1f3c",
+      "sha256": "f2755bb3e38c11ce17f855575c806dfe58bc1c74507852daa1b9a19433814f87",
+      "blob": "26179d63a9fce388a444fd9f28343f8c85849c7d",
       "bootstrapSourceUrl": "https://github.com/ahzs645/SmartImposter-WebGPU/blob/19e2a3a70dec8f2d46e327bfc4c68c15e039cb28/pgmaps/README.md"
     },
     {
@@ -328,8 +340,8 @@
       "file": "overlay/pgmaps/pgmaps-engine.js",
       "target": "pgmaps/pgmaps-engine.js",
       "mode": "100644",
-      "sha256": "fd8d203e39fdd725710b8fb0494d2d37849fef7ce8af1130cd7913fa29a2a064",
-      "blob": "1f2eb703b6a4b822b395cac4a37ed730cad0af98",
+      "sha256": "5279539cbc0b441d7cb305fbca7cf289545215dc01d07e8bcde4ed53bf755048",
+      "blob": "bb67b75d81ea520484ce2dcec79865356c0efd11",
       "bootstrapSourceUrl": "https://github.com/ahzs645/SmartImposter-WebGPU/blob/19e2a3a70dec8f2d46e327bfc4c68c15e039cb28/pgmaps/pgmaps-engine.js"
     },
     {

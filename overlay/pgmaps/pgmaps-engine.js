@@ -421,6 +421,9 @@ async function draw(now) {
 async function receive(data) {
   switch (data?.type) {
     case 'pgmaps-worker-init': {
+      // WebViews can expose WebGPU on the page but omit it in dedicated workers.
+      // Report that distinction before fetching and compiling the WASM module.
+      if (!navigator.gpu) throw new Error('WebGPU is unavailable in background workers on this device.')
       canvas = data.canvas
       viewport = data.viewport
       canvas.width = 1

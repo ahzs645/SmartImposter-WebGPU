@@ -1,11 +1,29 @@
 // Manual test of a PGMaps worker built with the generated BC model pack.
 // node tests/live-forest.cjs <worker directory> [optional JSON output file]
-// Requires Playwright, Chromium and a WebGPU adapter with BC support.
+// Requires Playwright, Chromium and a WebGPU adapter. NO_BC=1 forces the portable atlas path.
 const { chromium } = require('playwright')
 const fs = require('node:fs'),
   path = require('node:path'),
   assert = require('node:assert/strict')
 const root = path.resolve(process.argv[2] || path.join(__dirname, '..', 'dist-pgmaps-worker'))
+const withoutBC = process.env.NO_BC === '1'
+// Mask only the feature the device reports to the renderer. Each texture and
+// draw still goes through the real WebGPU device and validation.
+const portableProbe = `
+  const capabilities = Object.getOwnPropertyDescriptor(GPUAdapter.prototype, 'features').get
+  Object.defineProperty(GPUAdapter.prototype, 'features', {
+    get() {
+      return new Set([...capabilities.call(this)].filter(name => !name.startsWith('texture-compression-bc')))
+    }
+  })
+  const create = GPUDevice.prototype.createTexture
+  GPUDevice.prototype.createTexture = function (descriptor) {
+    if (descriptor.label?.startsWith('atlas ')) {
+      postMessage({ type: 'test-atlas', name: descriptor.label, format: descriptor.format })
+    }
+    return create.call(this, descriptor)
+  }
+`
 const args = [
   '--enable-unsafe-webgpu',
   '--use-angle=swiftshader',
@@ -19,7 +37,8 @@ const args = [
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM || '/usr/bin/chromium', args })
   const page = await browser.newPage()
   const rows = [],
-    errors = []
+    errors = [],
+    atlas = {}
   try {
     page.on('pageerror', (e) => {
       errors.push(e.message)
@@ -53,10 +72,7 @@ const args = [
           'harness.update_instances(forest.bytes)',
           'updates++;packetSize=forest.bytes.length;updatedAt=performance.now();reused=harness.update_instances(forest.bytes)===true;rebind=performance.now()-updatedAt',
         )
-        .replace(
-          'if (newScene || resize) harness.start(TECHNIQUE)',
-          'if (newScene || resize){startCount++;harness.start(TECHNIQUE)}',
-        )
+        .replace('harness.start(TECHNIQUE)', '{startCount++;harness.start(TECHNIQUE)}')
         .replace(
           '    frameShape = shape',
           `
@@ -65,9 +81,10 @@ const args = [
         send('test-frame',{stats:JSON.parse(harness.stats()),reused,rebind,afterUpload:updatedAt?performance.now()-updatedAt:null,samples,inMotion,maskBytes,packetSize,startCount,updates,hash,pixels:pixels.length,tiles:tiles.size,trees:bufferedForest.count,tilted:bufferedForest.tilted})
         frameShape = shape`,
         )
-      return route.fulfill({ body, contentType })
+      return route.fulfill({ body: withoutBC ? portableProbe + body : body, contentType })
     })
     await page.exposeFunction('record', (data) => {
+      if (data.type === 'test-atlas') atlas[data.name] = data.format
       if (data.type === 'pgmaps-engine-error' || data.error) errors.push(data.error || data.message)
       if (data.type === 'test-frame' || data.type === 'pgmaps-tree-tiles-applied') {
         rows.push(data)
@@ -148,6 +165,14 @@ const args = [
       }
     }
     const initial = await wait((r) => r.samples === 16)
+    if (withoutBC) {
+      assert.deepEqual(atlas, {
+        'atlas albedo': 'rgba8unorm',
+        'atlas normal': 'rg8unorm',
+        'atlas depth': 'rg8unorm',
+        'atlas visibility': 'rgba8unorm',
+      })
+    }
     await page.evaluate(() => window.motion())
     const moving = await wait((r) => r.inMotion)
     assert.equal(initial.stats['far replay capacity'], 0)

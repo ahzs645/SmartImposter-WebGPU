@@ -63,7 +63,7 @@ For a standalone page after building, run:
 python3 -m http.server 8462 --directory dist-pgmaps-worker
 ```
 
-Open `http://localhost:8462/` in a browser supporting WebGPU and BC compressed textures. This simple local server serves the already built output; use HTTPS in a hosted deployment. The adapter's original documentation is in `overlay/pgmaps/README.md`.
+Open `http://localhost:8462/` in a browser supporting worker WebGPU and OffscreenCanvas. Adapters without BC compressed textures use the same assets, expanded in the worker from the next smaller mip level. This simple local server serves the already built output; use HTTPS in a hosted deployment. The adapter's original documentation is in `overlay/pgmaps/README.md`.
 
 ## Edit the adapter
 
@@ -96,6 +96,14 @@ Explicit executable overrides are `SMARTIMPOSTER_PYTHON`, `SMARTIMPOSTER_CARGO`,
 The automated source tests cover deterministic composition, changed overlays and lock refresh, stale hashes, patch failures, file tampering and refused overwrites. Artifact tests cover checksum/provenance/model checks, clean-source enforcement, complete asset inventories and retaining the previous target on rejection. The original scene-adapter tests run against the composed source.
 
 The worker build compiles Rust for `wasm32-unknown-unknown` with the `pgmaps` feature and Cargo's locked dependency graph. `scripts/verify-wasm.mjs` loads the actual generated JavaScript bindings and WASM module, decodes every compressed asset through Rust, and compares it byte for byte with Node's independent Brotli decoder. A native `cargo test` is not a substitute: this harness uses browser-only canvas APIs. Browser acceptance additionally needs an OffscreenCanvas/WebGPU scene, completed frames, nonblank pixels, camera/terrain/water checks and the site's actual GPU. Software WebGPU is useful for API and shader smoke checks; it does not establish hardware performance.
+
+Test the portable atlas decoder after composition with the following commands. The browser test requires Playwright and a WebGPU adapter. It hides BC support from the worker and checks the texture formats and completed frames.
+
+```sh
+rustc --edition 2021 --test target/composed/$(node -p 'require("./upstream.lock.json").composition.inputsSha256')/harness/src/blocks.rs -o target/test-blocks
+target/test-blocks
+NO_BC=1 node tests/live-forest.cjs dist-pgmaps-worker
+```
 
 SmartImposter remains a live road-view renderer. This project does not advertise analysis-sheet capture, ground/class/depth evidence or report eligibility that the worker has not implemented. PGMaps retains its existing evidence renderer contract.
 

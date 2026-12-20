@@ -14,8 +14,11 @@ npm run build:pgmaps-worker
 npm run preview
 ```
 
-Open http://127.0.0.1:4177 in a browser with worker WebGPU and BC texture
-compression. The preview starts with a generated spruce stand. Drag to look and
+Open http://127.0.0.1:4177 in a browser with worker WebGPU and OffscreenCanvas.
+BC-capable devices sample the compressed textures directly. On other GPUs the
+worker decodes BC3 to RGBA8 and BC5 to RG8. It omits the largest mip level
+when at least two levels remain, keeping the expanded atlas memory bounded.
+The preview starts with a generated spruce stand. Drag to look and
 use WASD and Q/E to fly. Press 1 to return to the road or 2 to see the terrain
 from above. **Open a PGMaps 3D scene** reads the local JSON exported by PGMaps.
 
@@ -164,7 +167,8 @@ in a dense view. `far replay capacity` reports the current limit. With
 The optional readback is disabled during ordinary use.
 
 Run `node tests/live-forest.cjs dist-pgmaps-worker` with Playwright and
-Chromium available to exercise a BC worker. The test uses a local example
+Chromium available to exercise the worker. Set `NO_BC=1` to mask the optional
+BC feature and verify the actual uncompressed texture formats. The test uses a local example
 scene, checks motion and restoration at an odd viewport size and verifies
 tile addition, retry, eviction and growth past the original buffer sizes.
 Set `CHROMIUM` to override the default `/usr/bin/chromium` executable.
