@@ -1,7 +1,8 @@
 import init, { Harness, take_errors, unbrotli } from './pkg/si_web_harness.js'
-import { applyTileUpdates, encodeInstanceUpdate, encodeForest, lightFor, prepareScene } from './scene.mjs'
+import { applyTileUpdates, encodeInstanceUpdate, encodeForest, lightFor, prepareScene, speciesVariants } from './scene.mjs'
 import { FrameQueue, LIVE_IDLE_MS, MarkQueue, ShapeQueue, frameLamps, framePoints, frameLens, groomedSnowTexture, liveLight, meterBoost,
   partTransforms, readMeshes, readShape, rendererWork, shapeChange, skyStars, sceneVariants, loadPackFiles, groomedSnowScene } from './live.mjs'
+import { PipelineStore, standInScene } from './pipelines.mjs'
 
 const ENGINE = 'smartimposter'
 const CAPABILITIES = ['forest-light-v1', 'packed-arrays', 'packed-arrays-v2', 'stand-components-v1', 'stand-fields-v1',
@@ -71,20 +72,63 @@ function needsNear(lens) {
 }
 const SETTLE_SAMPLES = 16
 const clamp = (x, a, b) => Math.min(b, Math.max(a, x))
-const assetUrl = (name) => new URL('assets/' + name, import.meta.url)
+// What each file holds, by its address within the build: build.mjs writes the first few here, and the manifest lists the
+// models' own. A file asked for by its contents (`?v=`) never changes, so a kept copy is used without asking the server.
+const CONTENTS = {}
+function fileRequest(path, contents = CONTENTS[path]) {
+  const url = new URL(path, import.meta.url)
+  if (!contents) return new Request(url)
+  url.searchParams.set('v', contents)
+  return new Request(url, { cache: 'force-cache' })
+}
 const send = (type, data = {}, transfer = []) => self.postMessage({ type, engine: ENGINE, ...data }, transfer)
 const trace = (stage, detail) => send('pgmaps-engine-trace', { stage, detail })
 
-async function checkedFetch(resource) {
-  const response = await fetch(resource)
-  if (!response.ok) throw new Error('Could not load ' + resource.pathname.split('/').pop() + ' (' + response.status + ').')
+async function checkedFetch(request) {
+  const response = await fetch(request)
+  if (!response.ok) throw new Error('Could not load ' + new URL(request.url).pathname.split('/').pop() + ' (' + response.status + ').')
   return response
 }
 
+// What every scene needs is asked for as the worker starts, before the page hands over its canvas: a page may start the
+// worker early for that. Without WebGPU nothing is fetched, and `receive` says why.
+let wasmReady, firstFiles
+if (navigator.gpu) {
+  wasmReady = init({ module_or_path: checkedFetch(fileRequest('pkg/si_web_harness_bg.wasm')) })
+  firstFiles = Promise.all([
+    checkedFetch(fileRequest('assets/manifest.json')).then((response) => response.json()),
+    checkedFetch(fileRequest('assets/plants.bin.br')).then((response) => response.arrayBuffer()),
+  ])
+  // Reported where they are awaited.
+  wasmReady.catch(() => undefined)
+  firstFiles.catch(() => undefined)
+}
+const pipelines = navigator.gpu && self.GPUDevice ? new PipelineStore(self) : null
+
+const tag = i => String(i).padStart(2, '0')
+const modelFile = async (asset, name) =>
+  (await checkedFetch(fileRequest('assets/' + name + '.br', asset.contents?.[name]))).arrayBuffer()
+/**
+ * Model files asked for before the scene that uses them, by name; null for one that did not come (it is asked for again).
+ * Only their download is ahead: Safari holds this worker up while it compiles shaders, and a download carries on.
+ */
+const earlyFiles = new Map()
+async function fetchModelsEarly({ species, youngSpecies }) {
+  if (!firstFiles || !Array.isArray(species)) return
+  const [asset] = await firstFiles
+  const names = speciesVariants(asset.variants, species, youngSpecies ?? [])
+    .flatMap((i) => ['atlas_' + tag(i) + '.bin', 'near_' + tag(i) + '.bin'])
+  for (const name of ['spray.bin', ...names]) {
+    if (asset.files[name] && !earlyFiles.has(name)) earlyFiles.set(name, modelFile(asset, name).catch(() => null))
+  }
+}
+
 async function loadAssets(harness) {
-  const asset = await (await checkedFetch(assetUrl('manifest.json'))).json()
-  const load = async (name) => {
-    const bytes = new Uint8Array(await (await checkedFetch(assetUrl(name + '.br'))).arrayBuffer())
+  const [asset, plants] = await firstFiles
+  const load = async (name, given) => {
+    const early = given ?? await earlyFiles.get(name)
+    earlyFiles.delete(name)
+    const bytes = new Uint8Array(early ?? await modelFile(asset, name))
     const length = asset.files[name]
     // Servers that infer Content-Encoding from the extension hand fetch the already decoded bytes.
     const magic = {
@@ -97,12 +141,11 @@ async function loadAssets(harness) {
       throw new Error('Could not decode ' + name + ': ' + error, { cause: error })
     }
   }
-  harness.load_plants(await load('plants.bin'), TECHNIQUE)
+  harness.load_plants(await load('plants.bin', plants), TECHNIQUE)
   const flatMaterial = Uint8Array.of(83, 73, 84, 88, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
   const files = globalThis.siFiles = new Map()
   globalThis.siDeferNear = true
   const loaded = new Set()
-  const tag = i => String(i).padStart(2, '0')
   async function prepare(indices, atlases, meshes) {
     const names = new Map()
     if (meshes && asset.files['spray.bin']) names.set('spray.bin', null)
@@ -140,7 +183,11 @@ function schedule() {
   if (failed || scheduled || rendering || inFlight >= LIVE_IN_FLIGHT || !harness || !camera || !requestedScene) return
   if (samples >= (moving || live ? 1 : SETTLE_SAMPLES) && renderedRevision === revision) return
   scheduled = true
-  self.requestAnimationFrame((now) => {
+  // A new scene starts with its files, which need no frame: Safari gives none while it compiles shaders, and the files
+  // waited seconds for the last of them. The pause lets the messages sent with the scene (its meshes) arrive first.
+  const next = scene?.scene === requestedScene ? (run) => self.requestAnimationFrame(run)
+    : (run) => setTimeout(() => run(performance.now()), 8)
+  next((now) => {
     scheduled = false
     if (maxFps > 0 && now - lastFrameAt + 1 < 1000 / maxFps) {
       schedule()
@@ -175,6 +222,30 @@ function shapeOf(lens) {
   }
 }
 
+let warming
+/**
+ * Compiles what the first scene will be drawn with, all asked for at once (pipelines.mjs): as soon as the page says a
+ * scene is coming (`pgmaps-warm`), else while its model files arrive.
+ */
+async function warmPipelines(live, sceneEnvironment) {
+  if (!pipelines || options.has('nowarm')) return
+  try {
+    asset = await (assetPromise ??= loadAssets(harness))
+    const extra = liveLight(sceneEnvironment ?? {}, lightFor(sceneEnvironment, { live }), live)
+    const standIn = prepareScene(standInScene(), asset.variants)
+    pipelines.gather(() => {
+      harness.load_terrain(standIn.terrain.bytes)
+      harness.load_scene(encodeForest(standIn).bytes)
+      harness.set_live_shaders(extra.on, live)
+      harness.start(TECHNIQUE)
+    })
+    trace('pipelines ready', { count: await pipelines.settled() })
+  } catch (error) {
+    // Only a head start: the scene's own start makes whatever is missing, and reports what is wrong with it.
+    trace('pipelines not ready', { reason: String(error?.message ?? error) })
+  }
+}
+
 async function draw(now) {
   rendering = true
   const begun = performance.now()
@@ -192,7 +263,11 @@ async function draw(now) {
       const complete = !globalThis.siDeferNear || groomedSnowScene(request)
       if (nearPromise) await nearPromise
       if (request !== requestedScene) return
-      await asset.prepare(indices, true, complete)
+      const files = asset.prepare(indices, true, complete)
+      warming ??= warmPipelines(liveScene, environment ?? request.environment)
+      await files
+      await warming
+      await pipelines?.settled()
       if (request !== requestedScene) return
       if (complete) globalThis.siDeferNear = false
       scene = prepared
@@ -329,7 +404,11 @@ async function draw(now) {
     }
     if (newScene) globalThis.siLiveTiles = !!scene.scene.liveTreeTiles
     const work = rendererWork({ newScene, resize, shadersChanged, nearArrived: refresh })
-    if (work === 'start') harness.start(TECHNIQUE)
+    if (work === 'start') {
+      const before = pipelines?.waited
+      harness.start(TECHNIQUE)
+      trace('started', { compiled: pipelines && pipelines.waited - before })
+    }
     else if (work === 'refresh') harness.refresh_meshes()
     const metering = liveScene && env?.exposure === 'auto'
     harness.set_meter(metering)
@@ -388,6 +467,8 @@ async function draw(now) {
       })
     }
     frameShape = shape
+    // What the first scene did not use is let go.
+    if (newScene) earlyFiles.clear()
     if (newScene) send('pgmaps-engine-ready', { generation: scene.scene.liveTreeTiles?.generation, version: asset.version })
     for (const batch of batches) send('pgmaps-tree-tiles-applied', { generation: batch.generation, error: batchError })
     if (newScene || batches.length || samples === SETTLE_SAMPLES || now - lastStatsAt >= 850) {
@@ -418,6 +499,12 @@ async function draw(now) {
   schedule()
 }
 
+let warmLive = null
+function startWarm() {
+  // A scene that is already here is warmed for as it is drawn.
+  if (warmLive !== null && harness && !requestedScene) warming ??= warmPipelines(warmLive)
+}
+
 async function receive(data) {
   switch (data?.type) {
     case 'pgmaps-worker-init': {
@@ -428,12 +515,20 @@ async function receive(data) {
       viewport = data.viewport
       canvas.width = 1
       canvas.height = 1
-      await init()
-      harness = await Harness.create_offscreen(canvas, 55)
+      await wasmReady
+      const create = () => Harness.create_offscreen(canvas, 55)
+      harness = await (pipelines && !options.has('nowarm') ? pipelines.gather(create) : create())
       trace('WebGPU ready', JSON.parse(harness.adapter_info()))
       send('pgmaps-engine-hello', { accepts: CAPABILITIES })
+      startWarm()
       return
     }
+    case 'pgmaps-warm':
+      // Sent straight after the canvas, before there is a harness: started once there is one.
+      warmLive = data.live === true
+      fetchModelsEarly(data).catch(() => undefined)
+      startWarm()
+      return
     case 'pgmaps-worker-viewport':
       viewport = data.viewport
       break

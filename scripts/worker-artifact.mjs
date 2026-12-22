@@ -10,7 +10,7 @@ export const BUNDLE_FORMAT = 'pgmaps-worker-bundle'
 const SHA256 = /^[0-9a-f]{64}$/
 const GIT_SHA = /^[0-9a-f]{40}$/
 const REQUIRED_FILES = [
-  'pgmaps-engine.js', 'scene.mjs', 'pkg/si_web_harness.js', 'pkg/si_web_harness_bg.wasm',
+  'pgmaps-engine.js', 'pipelines.mjs', 'scene.mjs', 'pkg/si_web_harness.js', 'pkg/si_web_harness_bg.wasm',
   'assets/manifest.json', 'assets/key', 'LICENSE-SMARTIMPOSTER',
 ]
 

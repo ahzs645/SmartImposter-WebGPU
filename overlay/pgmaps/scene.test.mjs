@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { exampleScene } from './example.mjs'
-import { applyTileUpdates, encodeInstanceUpdate, encodeForest, lightFor, prepareScene, regionOf } from './scene.mjs'
+import { applyTileUpdates, encodeInstanceUpdate, encodeForest, lightFor, prepareScene, regionOf, speciesVariants } from './scene.mjs'
 
 const variant = { id: 'spruce', width: 6, height: 16 }
 const fields = ['x', 'y', 'z', 'species', 'height', 'crownWidth', 'tone']
@@ -482,4 +482,11 @@ test('forest gains and ground colours are bounded, independent of the sun and re
   assert.deepEqual(tuned.sun, base.sun)
   assert.deepEqual(lightFor({ forestLight: { canopyEV: NaN, floor: { ...floor, moss: -1 } } }).forestLight,
     { canopyEV: 0, groundEV: 0, floor: null })
+})
+
+test('the drawings a species may take are its own, its varieties and its young form', () => {
+  const variants = ['pine', 'spruce', 'pineYoung', 'pine_v1', 'spruce_v1', 'pine_v2', 'shrub'].map((id) => ({ id }))
+  assert.deepEqual(speciesVariants(variants, ['pine']), [0, 3, 5])
+  assert.deepEqual(speciesVariants(variants, ['spruce', 'unknown'], ['pine']), [1, 2, 4])
+  assert.deepEqual(speciesVariants(variants), [])
 })

@@ -261,16 +261,16 @@
       "file": "overlay/pgmaps/README.md",
       "target": "pgmaps/README.md",
       "mode": "100644",
-      "sha256": "f2755bb3e38c11ce17f855575c806dfe58bc1c74507852daa1b9a19433814f87",
-      "blob": "26179d63a9fce388a444fd9f28343f8c85849c7d",
+      "sha256": "9d3d53ee93593ea52d53da78d8738121128cc10a380edff366014cfb70957877",
+      "blob": "2e87f84d2e5a442a3065f7e507492fb5fe89b3a5",
       "bootstrapSourceUrl": "https://github.com/ahzs645/SmartImposter-WebGPU/blob/19e2a3a70dec8f2d46e327bfc4c68c15e039cb28/pgmaps/README.md"
     },
     {
       "file": "overlay/pgmaps/bake.mjs",
       "target": "pgmaps/bake.mjs",
       "mode": "100644",
-      "sha256": "4850706a6a2f64d18908a4c0134f2a9a811dd61ecb7813f01c3e4cac54ef42ed",
-      "blob": "3bd124efdd25ad80acc4fe67617915f81a4d3b32",
+      "sha256": "c7c1aef88a2fe3aa3e0bf4e76800b04b6aba9b2c9d48748a1822cc87017679f1",
+      "blob": "c55e6545706f54d082366476835d863be8d51c7a",
       "bootstrapSourceUrl": "https://github.com/ahzs645/SmartImposter-WebGPU/blob/19e2a3a70dec8f2d46e327bfc4c68c15e039cb28/pgmaps/bake.mjs"
     },
     {
@@ -284,8 +284,8 @@
       "file": "overlay/pgmaps/build.mjs",
       "target": "pgmaps/build.mjs",
       "mode": "100644",
-      "sha256": "784f9128d462b84f5513b4a0a3af9cd63c250e90a2d09895a3a8fc301b83b958",
-      "blob": "eef2ac2bc00d890ade05a4fcd47d6e901d682bb4",
+      "sha256": "ac36caa7ad25d8089c84a2c26fdef687fe86b4bbd609017a605f2bd002a6e741",
+      "blob": "2a71e98cfa34f42b26a03e58febc073327888451",
       "bootstrapSourceUrl": "https://github.com/ahzs645/SmartImposter-WebGPU/blob/19e2a3a70dec8f2d46e327bfc4c68c15e039cb28/pgmaps/build.mjs"
     },
     {
@@ -330,24 +330,38 @@
       "file": "overlay/pgmaps/pgmaps-engine.js",
       "target": "pgmaps/pgmaps-engine.js",
       "mode": "100644",
-      "sha256": "5279539cbc0b441d7cb305fbca7cf289545215dc01d07e8bcde4ed53bf755048",
-      "blob": "bb67b75d81ea520484ce2dcec79865356c0efd11",
+      "sha256": "a75d825a76a9bbc846209cf265820731abd28a24055349245ede312818f6cfec",
+      "blob": "db4a7e498add00f5d93904de3f4ba9314ad9f721",
       "bootstrapSourceUrl": "https://github.com/ahzs645/SmartImposter-WebGPU/blob/19e2a3a70dec8f2d46e327bfc4c68c15e039cb28/pgmaps/pgmaps-engine.js"
+    },
+    {
+      "file": "overlay/pgmaps/pipelines.mjs",
+      "target": "pgmaps/pipelines.mjs",
+      "mode": "100644",
+      "sha256": "0c80123947aaad193dae813e15208ef04b441d2f74447b51f856aab69c9e91e9",
+      "blob": "d2179639e67b2b8bbb5f7f5aba7a39860b9d6c76"
+    },
+    {
+      "file": "overlay/pgmaps/pipelines.test.mjs",
+      "target": "pgmaps/pipelines.test.mjs",
+      "mode": "100644",
+      "sha256": "dc87800cd70d193e95d02bd93ac3161caa11379baab58a9e057a5e6646994be0",
+      "blob": "5eb881759bcafc6a1bbc0b41c32ae6398d2aef1a"
     },
     {
       "file": "overlay/pgmaps/scene.mjs",
       "target": "pgmaps/scene.mjs",
       "mode": "100644",
-      "sha256": "1deed332d1b326e5ceaca27f092104bbb6e4894c8d480a956b1bf1952cfd6921",
-      "blob": "02bc0030dee4fd99765a756e7ac43914705327db",
+      "sha256": "52fead54b1db3ead1144cdadc45862b622c49b175a6a4f23d2f9d1765b8f01af",
+      "blob": "2c33db2d3bf9772f9ffe6a23b77970404eb9b920",
       "bootstrapSourceUrl": "https://github.com/ahzs645/SmartImposter-WebGPU/blob/19e2a3a70dec8f2d46e327bfc4c68c15e039cb28/pgmaps/scene.mjs"
     },
     {
       "file": "overlay/pgmaps/scene.test.mjs",
       "target": "pgmaps/scene.test.mjs",
       "mode": "100644",
-      "sha256": "9f73d59d8902bfeb039d6df44090a3031426f28e6212814da76338db42ca105e",
-      "blob": "bbabd44d77b13f2423859cfb9f62192896628d5c",
+      "sha256": "d9fd4bd4c7965b9d870dbfc1b4fef8fd33afbe9beb2734c8ad6b4814cca77a46",
+      "blob": "824b965a5a3c3239490f04a7c582d24c4a2c97e3",
       "bootstrapSourceUrl": "https://github.com/ahzs645/SmartImposter-WebGPU/blob/19e2a3a70dec8f2d46e327bfc4c68c15e039cb28/pgmaps/scene.test.mjs"
     },
     {
@@ -379,8 +393,8 @@
     "unchangedOmittedSubtrees": "Validated by pinned Git tree identity; unrelated benchmark/media bytes are not downloaded."
   },
   "composition": {
-    "expectedTree": "83ad498ddcd7835d930e0c166863618bc430d213",
-    "inputsSha256": "1c745ae00e50f4f6f9a19523abfa57d6137bd01190648fa7d2a9a34d58972cae",
+    "expectedTree": "8472b0e024ed8232ef40b2aad85b114140fe5351",
+    "inputsSha256": "82cf7323816d49f4846994f9370dfc885064a3918a46700bb7093bf5458adde3",
     "commitIdentity": {
       "name": "Integration Builder",
       "email": "noreply@local.invalid",

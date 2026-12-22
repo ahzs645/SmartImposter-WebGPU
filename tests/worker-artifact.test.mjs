@@ -29,7 +29,7 @@ async function fixture(t, source = metadata()) {
   await mkdir(join(bundle, 'assets'), { recursive: true })
   await mkdir(join(bundle, 'pkg'), { recursive: true })
   // Use the real adapter's protocol declaration; binary fixtures test distribution, not GPU rendering.
-  for (const name of ['pgmaps-engine.js', 'scene.mjs']) {
+  for (const name of ['pgmaps-engine.js', 'pipelines.mjs', 'scene.mjs']) {
     await cp(join(repository, 'overlay', 'pgmaps', name), join(bundle, name))
   }
   await writeFile(join(bundle, 'pkg/si_web_harness.js'), 'export default async function init() {}\n')

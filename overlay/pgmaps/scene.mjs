@@ -506,6 +506,12 @@ function maskIndex(mask, x, y) {
     + clamp(Math.floor((0.5 + x / (2 * mask.half)) * mask.size), 0, mask.size - 1)) * 4
 }
 
+/** The drawings `speciesDrawing` may choose for trees of these species, by their place in `variants`. */
+export function speciesVariants(variants, species = [], young = []) {
+  const ids = new Set([...species.flatMap((id) => [id, id + '_v1', id + '_v2']), ...young.map((id) => id + 'Young')])
+  return variants.flatMap(({ id }, i) => ids.has(id) ? [i] : [])
+}
+
 function speciesDrawing(byName, species, form, selector = 0) {
   if (form === 2 && byName.has('shrub')) return byName.get('shrub')
   if (form === 1 && byName.has(species + 'Young')) return byName.get(species + 'Young')

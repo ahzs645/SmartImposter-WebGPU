@@ -4,7 +4,7 @@ import { cp, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { bakePack } from './bake.mjs'
+import { bakePack, contentName } from './bake.mjs'
 import { exampleModels, exampleScene } from './example.mjs'
 
 const directory = dirname(fileURLToPath(import.meta.url))
@@ -42,7 +42,7 @@ try {
   run('cargo', ['build', '--release', '--locked', '-p', 'si_web_harness', '--target', 'wasm32-unknown-unknown', '--features', 'pgmaps'])
   run(cli, ['--target', 'web', '--out-dir', join(staging, 'pkg'),
     join(root, 'target', 'wasm32-unknown-unknown', 'release', 'si_web_harness.wasm')])
-  for (const name of ['pgmaps-engine.js', 'scene.mjs', 'live.mjs', 'index.html', 'example-view.js']) {
+  for (const name of ['pgmaps-engine.js', 'pipelines.mjs', 'scene.mjs', 'live.mjs', 'index.html', 'example-view.js']) {
     await cp(join(directory, name), join(staging, name))
   }
   await cp(join(root, 'LICENSE'), join(staging, 'LICENSE-SMARTIMPOSTER'))
@@ -52,6 +52,16 @@ try {
     await bakePack(models, join(staging, 'assets'), version)
     await writeFile(join(staging, 'assets', 'key'), key)
   }
+  // The entry names the files it asks for first by their contents, so a kept copy of an unchanged one is used unasked.
+  const entry = join(staging, 'pgmaps-engine.js')
+  const contents = {}
+  for (const path of ['pkg/si_web_harness_bg.wasm', 'assets/manifest.json', 'assets/plants.bin.br']) {
+    contents[path] = contentName(await readFile(join(staging, path)))
+  }
+  const source = await readFile(entry, 'utf8')
+  const placeholder = 'const CONTENTS = {}\n'
+  if (source.split(placeholder).length !== 2) throw new Error('pgmaps-engine.js: expected one ' + placeholder.trim())
+  await writeFile(entry, source.replace(placeholder, 'const CONTENTS = ' + JSON.stringify(contents) + '\n'))
   await writeFile(join(staging, 'example-scene.json'), JSON.stringify(exampleScene()))
   await rm(output, { recursive: true, force: true })
   await rename(staging, output)

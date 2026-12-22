@@ -42,6 +42,23 @@ and south, preserving the vertical lens and the individual tree's height and
 crown width. The demo's older SISC reader uses uniform scale. PGMaps' internal
 SISC v2 writes a separate horizontal scale without changing PGMaps saved files.
 
+A page may send `pgmaps-warm` straight after `pgmaps-worker-init`, before it has a
+scene: `live` when frames will drive it, `species` and `youngSpecies` for the trees
+it will hold. The worker fetches those models and compiles the shaders meanwhile.
+The message is a hint and never changes the picture.
+
+`pipelines.mjs` keeps every GPU pipeline by its contents. The renderer's first
+pipelines are asked for with `create…PipelineAsync` during a start on a small
+stand-in scene, so nothing waits behind them; later starts, after a resize or for
+another scene, compile nothing. `?nowarm` on the worker's address turns this off to
+compare. The trace stage `started` gives the pipelines compiled while a start waited.
+
+`build.mjs` names the WebAssembly, manifest and plant catalogue by a hash of their
+contents in the worker's entry, and the manifest names each model file the same way.
+The worker asks for them with `?v=<hash>`, so a browser keeps an unchanged file
+without asking the server again. The entry itself has no such name: serve it so that
+a new build is noticed.
+
 The route's terrain and material mask stay mounted across tree-tile updates.
 With `tree-tile-route-v1`, fallback trees grow at finer spacing in the tiles
 within 480 metres of the route. The worker budgets about 96,000 candidate
