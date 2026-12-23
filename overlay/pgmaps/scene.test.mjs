@@ -490,3 +490,32 @@ test('the drawings a species may take are its own, its varieties and its young f
   assert.deepEqual(speciesVariants(variants, ['spruce', 'unknown'], ['pine']), [1, 2, 4])
   assert.deepEqual(speciesVariants(variants), [])
 })
+
+test('surveyed crowns are packed for the first trees, and a tree without one stays as it was', () => {
+  const scene = smallScene()
+  const plain = encodeForest(prepareScene(scene, [variant]))
+  assert.equal(plain.shaped, 0)
+  scene.trees.data.push(...scene.trees.data.slice(0, fields.length))
+  scene.trees.data[fields.length] += 5
+  scene.trees.count = 2
+  scene.trees.profiles = new Float32Array(64)
+  const second = scene.trees.profiles.subarray(32)
+  second.fill(1)
+  second[2] = 1.5 // north reaches further
+  second[8 + 16 + 2] = 0.5 // and less of it at the top
+  const forest = encodeForest(prepareScene(scene, [variant]))
+  const view = new DataView(forest.bytes.buffer)
+  assert.equal(forest.trees, 2)
+  assert.equal(forest.shaped, 1)
+  assert.deepEqual([view.getUint32(36, true), view.getUint32(40, true)], [24, 1])
+  assert.equal(view.getFloat32(48, true), scene.trees.data[fields.length], 'the shaped tree is first')
+  const crown = forest.bytes.subarray(-24)
+  assert.equal(crown[0], 64)
+  assert.equal(crown[2], 96)
+  assert.equal(crown[8 + 2], 96)
+  assert.equal(crown[16 + 2], 48)
+  scene.trees.species = ['snag']
+  assert.equal(encodeForest(prepareScene(scene, [{ ...variant, id: 'snag' }])).shaped, 0)
+  second[0] = NaN
+  assert.throws(() => prepareScene(scene, [variant]), /crown profiles/)
+})

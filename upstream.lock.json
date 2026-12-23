@@ -238,6 +238,35 @@
         "harness/src/lib.rs",
         "harness/src/techniques/tm_march.rs"
       ]
+    },
+    {
+      "file": "patches/0014-crown-profiles.patch",
+      "purpose": "Shape trees by a crown measured in eight directions and three heights, the same way for meshes, impostors and shadows.",
+      "removeWhen": "Upstream supports a per-instance crown shape in its mesh, impostor and shadow passes.",
+      "sha256": "6d530fd9edaa3b793c523aadbab32568e91b32437026fd5a4632c86b58e07339",
+      "paths": [
+        "harness/src/pack.rs",
+        "harness/src/techniques/forest/light.wgsl",
+        "harness/src/techniques/forest/live.rs",
+        "harness/src/techniques/forest/march.wgsl",
+        "harness/src/techniques/forest/mesh.wgsl",
+        "harness/src/techniques/forest/near.rs",
+        "harness/src/techniques/forest/shared.wgsl",
+        "harness/src/techniques/shadows/build.rs",
+        "harness/src/techniques/shadows/resolve.wgsl",
+        "harness/src/techniques/ts_shadows.rs",
+        "harness/src/techniques/tz_forest.rs"
+      ]
+    },
+    {
+      "file": "patches/0015-grass-light.patch",
+      "purpose": "Colour and light grass and herbs alike as meshes and as impostors.",
+      "removeWhen": "Upstream shades foliage-only meshes and impostors from the same palette and leaf sides.",
+      "sha256": "1d5fbb1050e43a4d238bd235a506aa61146dc8381d5fded1df8b7a0c039dc69d",
+      "paths": [
+        "harness/src/shaders/common.wgsl",
+        "harness/src/techniques/forest/mesh.wgsl"
+      ]
     }
   ],
   "overlay": [
@@ -330,8 +359,8 @@
       "file": "overlay/pgmaps/pgmaps-engine.js",
       "target": "pgmaps/pgmaps-engine.js",
       "mode": "100644",
-      "sha256": "a75d825a76a9bbc846209cf265820731abd28a24055349245ede312818f6cfec",
-      "blob": "db4a7e498add00f5d93904de3f4ba9314ad9f721",
+      "sha256": "ad36b6023e1894288565524a5f1042dbbea7a66015c483973234f8e749ce1ab3",
+      "blob": "36fb6110bb5c815f96c9e580580077e7922a2bfe",
       "bootstrapSourceUrl": "https://github.com/ahzs645/SmartImposter-WebGPU/blob/19e2a3a70dec8f2d46e327bfc4c68c15e039cb28/pgmaps/pgmaps-engine.js"
     },
     {
@@ -352,16 +381,16 @@
       "file": "overlay/pgmaps/scene.mjs",
       "target": "pgmaps/scene.mjs",
       "mode": "100644",
-      "sha256": "52fead54b1db3ead1144cdadc45862b622c49b175a6a4f23d2f9d1765b8f01af",
-      "blob": "2c33db2d3bf9772f9ffe6a23b77970404eb9b920",
+      "sha256": "99dc5b5eb577f9a46770b61fe55a725773d1d3f14545f248b6081a4afdc52819",
+      "blob": "ad20d17e151ee7499f9f01b7ba7e04c12f3046e5",
       "bootstrapSourceUrl": "https://github.com/ahzs645/SmartImposter-WebGPU/blob/19e2a3a70dec8f2d46e327bfc4c68c15e039cb28/pgmaps/scene.mjs"
     },
     {
       "file": "overlay/pgmaps/scene.test.mjs",
       "target": "pgmaps/scene.test.mjs",
       "mode": "100644",
-      "sha256": "d9fd4bd4c7965b9d870dbfc1b4fef8fd33afbe9beb2734c8ad6b4814cca77a46",
-      "blob": "824b965a5a3c3239490f04a7c582d24c4a2c97e3",
+      "sha256": "b1b938f2d5cef78c0e30ef5260f46dfff5dab08129790c72b876a9bf46ae24a9",
+      "blob": "1620b14b3aba94338d1c1c26bae83cec5c0b0f62",
       "bootstrapSourceUrl": "https://github.com/ahzs645/SmartImposter-WebGPU/blob/19e2a3a70dec8f2d46e327bfc4c68c15e039cb28/pgmaps/scene.test.mjs"
     },
     {
@@ -393,8 +422,8 @@
     "unchangedOmittedSubtrees": "Validated by pinned Git tree identity; unrelated benchmark/media bytes are not downloaded."
   },
   "composition": {
-    "expectedTree": "8472b0e024ed8232ef40b2aad85b114140fe5351",
-    "inputsSha256": "82cf7323816d49f4846994f9370dfc885064a3918a46700bb7093bf5458adde3",
+    "expectedTree": "a73eb52f001a778d5bcabaf42fc832ca44298226",
+    "inputsSha256": "9a27360ffeec33c7cfd7bd172e25ece0a947b716ce7b477aa8797132b1fda8e8",
     "commitIdentity": {
       "name": "Integration Builder",
       "email": "noreply@local.invalid",
