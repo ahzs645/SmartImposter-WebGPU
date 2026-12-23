@@ -243,7 +243,7 @@
       "file": "patches/0014-crown-profiles.patch",
       "purpose": "Shape trees by a crown measured in eight directions and three heights, the same way for meshes, impostors and shadows.",
       "removeWhen": "Upstream supports a per-instance crown shape in its mesh, impostor and shadow passes.",
-      "sha256": "6d530fd9edaa3b793c523aadbab32568e91b32437026fd5a4632c86b58e07339",
+      "sha256": "40c4ee20a2348baaeb0229bfe01359e05c033b879345b7ec3f239f1bbef84026",
       "paths": [
         "harness/src/pack.rs",
         "harness/src/techniques/forest/light.wgsl",
@@ -290,8 +290,8 @@
       "file": "overlay/pgmaps/README.md",
       "target": "pgmaps/README.md",
       "mode": "100644",
-      "sha256": "9d3d53ee93593ea52d53da78d8738121128cc10a380edff366014cfb70957877",
-      "blob": "2e87f84d2e5a442a3065f7e507492fb5fe89b3a5",
+      "sha256": "2a9eb7817703f9a47e2dc662abc1b7e0d21f597eb2cdc6ce2b6d09f600a7e136",
+      "blob": "893edd9b7e9aac7aedc7fe7398737fe97bbf5e1f",
       "bootstrapSourceUrl": "https://github.com/ahzs645/SmartImposter-WebGPU/blob/19e2a3a70dec8f2d46e327bfc4c68c15e039cb28/pgmaps/README.md"
     },
     {
@@ -359,8 +359,8 @@
       "file": "overlay/pgmaps/pgmaps-engine.js",
       "target": "pgmaps/pgmaps-engine.js",
       "mode": "100644",
-      "sha256": "ad36b6023e1894288565524a5f1042dbbea7a66015c483973234f8e749ce1ab3",
-      "blob": "36fb6110bb5c815f96c9e580580077e7922a2bfe",
+      "sha256": "7e3213b1c152d9203c5f8904725269a66c337ef517e0006579b6a510ac3502a6",
+      "blob": "c23041a080edc0c6060a750ac1f2264e110b971f",
       "bootstrapSourceUrl": "https://github.com/ahzs645/SmartImposter-WebGPU/blob/19e2a3a70dec8f2d46e327bfc4c68c15e039cb28/pgmaps/pgmaps-engine.js"
     },
     {
@@ -381,16 +381,16 @@
       "file": "overlay/pgmaps/scene.mjs",
       "target": "pgmaps/scene.mjs",
       "mode": "100644",
-      "sha256": "99dc5b5eb577f9a46770b61fe55a725773d1d3f14545f248b6081a4afdc52819",
-      "blob": "ad20d17e151ee7499f9f01b7ba7e04c12f3046e5",
+      "sha256": "0ca9a7172b69f7828189d0aa0d63fcd42a4747433d3f59d39528108e45c2ba40",
+      "blob": "02f64ea1b03b44e04bbee78558f8ace4e14bae5f",
       "bootstrapSourceUrl": "https://github.com/ahzs645/SmartImposter-WebGPU/blob/19e2a3a70dec8f2d46e327bfc4c68c15e039cb28/pgmaps/scene.mjs"
     },
     {
       "file": "overlay/pgmaps/scene.test.mjs",
       "target": "pgmaps/scene.test.mjs",
       "mode": "100644",
-      "sha256": "b1b938f2d5cef78c0e30ef5260f46dfff5dab08129790c72b876a9bf46ae24a9",
-      "blob": "1620b14b3aba94338d1c1c26bae83cec5c0b0f62",
+      "sha256": "5f8b4703fdc586804ecaaa62abf8cf4da00f4a9fc78a16576738afdcced1f992",
+      "blob": "7951951142922a6e0d3748e2a0dace7545216357",
       "bootstrapSourceUrl": "https://github.com/ahzs645/SmartImposter-WebGPU/blob/19e2a3a70dec8f2d46e327bfc4c68c15e039cb28/pgmaps/scene.test.mjs"
     },
     {
@@ -422,8 +422,8 @@
     "unchangedOmittedSubtrees": "Validated by pinned Git tree identity; unrelated benchmark/media bytes are not downloaded."
   },
   "composition": {
-    "expectedTree": "a73eb52f001a778d5bcabaf42fc832ca44298226",
-    "inputsSha256": "9a27360ffeec33c7cfd7bd172e25ece0a947b716ce7b477aa8797132b1fda8e8",
+    "expectedTree": "dc96fc688b852a690e30f54d18a59a479f3ca30e",
+    "inputsSha256": "c2996728cb3f28f1a6a43d9d97c5d6f94e6bf52cf641e28919218403362a6f88",
     "commitIdentity": {
       "name": "Integration Builder",
       "email": "noreply@local.invalid",

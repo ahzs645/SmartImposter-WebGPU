@@ -507,15 +507,39 @@ test('surveyed crowns are packed for the first trees, and a tree without one sta
   const view = new DataView(forest.bytes.buffer)
   assert.equal(forest.trees, 2)
   assert.equal(forest.shaped, 1)
-  assert.deepEqual([view.getUint32(36, true), view.getUint32(40, true)], [24, 1])
+  assert.deepEqual([view.getUint32(36, true), view.getUint32(40, true)], [32, 1])
   assert.equal(view.getFloat32(48, true), scene.trees.data[fields.length], 'the shaped tree is first')
-  const crown = forest.bytes.subarray(-24)
+  const crown = forest.bytes.subarray(-32)
   assert.equal(crown[0], 64)
   assert.equal(crown[2], 96)
   assert.equal(crown[8 + 2], 96)
   assert.equal(crown[16 + 2], 48)
+  assert.equal(crown[24 + 2], 48, 'the tip follows the top height')
+  scene.trees.crownTips = new Float32Array(16).fill(1)
+  scene.trees.crownTips[8 + 2] = 2
+  assert.equal(encodeForest(prepareScene(scene, [variant])).bytes.at(-32 + 24 + 2), 191, 'unless it has its own')
+  scene.trees.crownTips = new Float32Array(8)
+  assert.throws(() => prepareScene(scene, [variant]), /crown profiles/)
+  delete scene.trees.crownTips
   scene.trees.species = ['snag']
   assert.equal(encodeForest(prepareScene(scene, [{ ...variant, id: 'snag' }])).shaped, 0)
   second[0] = NaN
   assert.throws(() => prepareScene(scene, [variant]), /crown profiles/)
+})
+
+test('a scene may name the drawing of a tree, and one not known is drawn as its species', () => {
+  const scene = smallScene()
+  const named = { ...variant, id: 'survey_1' }
+  const drawn = () => new DataView(encodeForest(prepareScene(scene, [variant, named])).bytes.buffer)
+  const before = drawn()
+  scene.trees.drawingIds = ['survey_1', 'elsewhere']
+  scene.trees.drawings = Uint8Array.of(1)
+  const after = drawn()
+  const changed = [...Array(6).keys()].filter((i) => before.getUint32(48 + i * 4, true) !== after.getUint32(48 + i * 4, true))
+  assert.equal(changed.length > 0, true)
+  scene.trees.drawings = Uint8Array.of(2)
+  assert.deepEqual(new Uint8Array(drawn().buffer), new Uint8Array(before.buffer))
+  scene.trees.drawings = Uint8Array.of(1, 1)
+  assert.throws(() => prepareScene(scene, [variant, named]), /tree drawings/)
+  assert.deepEqual(speciesVariants([variant, named], [], [], ['survey_1']), [1])
 })
