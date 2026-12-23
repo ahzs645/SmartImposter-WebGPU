@@ -43,7 +43,7 @@ crown width. The demo's older SISC reader uses uniform scale. PGMaps' internal
 SISC v2 writes a separate horizontal scale without changing PGMaps saved files.
 
 A page may send `pgmaps-warm` straight after `pgmaps-worker-init`, before it has a
-scene: `live` when frames will drive it, `species` and `youngSpecies` for the trees
+scene: `live` when frames will drive it, `species`, `youngSpecies` and `drawings` for the trees
 it will hold. The worker fetches those models and compiles the shaders meanwhile.
 The message is a hint and never changes the picture.
 

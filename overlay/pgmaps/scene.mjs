@@ -506,9 +506,9 @@ function maskIndex(mask, x, y) {
     + clamp(Math.floor((0.5 + x / (2 * mask.half)) * mask.size), 0, mask.size - 1)) * 4
 }
 
-/** The drawings `speciesDrawing` may choose for trees of these species, by their place in `variants`. */
-export function speciesVariants(variants, species = [], young = []) {
-  const ids = new Set([...species.flatMap((id) => [id, id + '_v1', id + '_v2']), ...young.map((id) => id + 'Young')])
+/** The drawings `speciesDrawing` may choose for trees of these species, and any `drawings` by name, by their place in `variants`. */
+export function speciesVariants(variants, species = [], young = [], drawings = []) {
+  const ids = new Set([...drawings, ...species.flatMap((id) => [id, id + '_v1', id + '_v2']), ...young.map((id) => id + 'Young')])
   return variants.flatMap(({ id }, i) => ids.has(id) ? [i] : [])
 }
 
@@ -578,15 +578,17 @@ function applyBurnState(stem, mask, byName) {
 
 // A surveyed crown (`trees.profiles`, 32 numbers a tree: PGMaps' crownProfile.ts): the reach in
 // eight directions, anticlockwise from east, as a share of the tree's half width; then what is left
-// of it at three heights, low to high. The renderer takes their products (pack.rs CrownShape).
+// of it at three heights, low to high. `trees.crownTips` has 8 more a tree: what is left at the tip,
+// which else is the third height's. The renderer takes their products (pack.rs CrownShape).
 const PROFILE_NUMBERS = 32
+const CROWN_BYTES = 32
 const MAX_CROWN_FACTOR = 4
 const MAX_SHAPED_TREES = 65535
-function crownBytes(profile) {
-  const bytes = new Uint8Array(24)
-  for (let row = 0; row < 3; row++) {
+function crownBytes(profile, tip = profile.subarray(24)) {
+  const bytes = new Uint8Array(CROWN_BYTES)
+  for (let row = 0; row < 4; row++) {
     for (let sector = 0; sector < 8; sector++) {
-      const factor = profile[sector] * profile[8 + row * 8 + sector]
+      const factor = profile[sector] * (row < 3 ? profile[8 + row * 8 + sector] : tip[sector])
       bytes[row * 8 + sector] = Math.round(Math.min(factor, MAX_CROWN_FACTOR) * 255 / MAX_CROWN_FACTOR)
     }
   }
@@ -599,17 +601,24 @@ function treesOf(table, byName, origin, terrain, mask) {
   if (!Array.isArray(fields) || FIELDS.some((name, i) => fields[i] !== name) || data.length % fields.length !== 0) {
     throw new Error('SmartImposter could not read the scene’s tree records.')
   }
-  const { profiles } = table
-  if (profiles && (!(profiles instanceof Float32Array) || profiles.length !== data.length / fields.length * PROFILE_NUMBERS
-      || profiles.some((v) => !finite(v) || v < 0 || v > 6))) {
+  const { profiles, crownTips: tips, drawings, drawingIds = [] } = table
+  const count = data.length / fields.length
+  const unreadable = (values, each) => values && (!(values instanceof Float32Array) || values.length !== count * each
+    || values.some((v) => !finite(v) || v < 0 || v > 6))
+  if (unreadable(profiles, PROFILE_NUMBERS) || unreadable(tips, 8)) {
     throw new Error('SmartImposter could not read the scene’s crown profiles.')
+  }
+  // Which drawing a tree is, by name (1 on, in `drawingIds`; 0 leaves it to its species, as does a name not known here).
+  if (drawings && (!(drawings instanceof Uint8Array) || drawings.length !== count || !Array.isArray(drawingIds))) {
+    throw new Error('SmartImposter could not read the scene’s tree drawings.')
   }
   const formIndex = fields.indexOf('form')
   const stems = []
   for (let o = 0; o < data.length; o += fields.length) {
     const [x, y, z, speciesId, height, width, tone] = [data[o], data[o + 1], data[o + 2], data[o + 3], data[o + 4], data[o + 5], data[o + 6]]
     const selector = hash(Math.round(x), Math.round(y), 0x71a3)
-    const variant = speciesDrawing(byName, species[speciesId], formIndex < 0 ? 0 : data[o + formIndex], selector)
+    const variant = byName.get(drawingIds[(drawings?.[o / fields.length] ?? 0) - 1])
+      ?? speciesDrawing(byName, species[speciesId], formIndex < 0 ? 0 : data[o + formIndex], selector)
     if (!variant || ![x, y, z, height, width].every(finite) || height <= 0 || width <= 0) continue
     const ground = terrain.coverage(x, y)
     // Keep the supplied elevation where the receiving DEM has no post.
@@ -617,8 +626,9 @@ function treesOf(table, byName, origin, terrain, mask) {
     const resolved = mask ? applyBurnState(stem, mask, byName) : stem
     if (resolved && profiles && resolved.variant.id !== 'snag') {
       // (a row that starts with 0 is a tree without a measured crown)
-      const row = o / fields.length * PROFILE_NUMBERS
-      if (profiles[row] > 0) resolved.crown = crownBytes(profiles.subarray(row, row + PROFILE_NUMBERS))
+      const tree = o / fields.length
+      const row = tree * PROFILE_NUMBERS
+      if (profiles[row] > 0) resolved.crown = crownBytes(profiles.subarray(row, row + PROFILE_NUMBERS), tips?.subarray(tree * 8, tree * 8 + 8))
     }
     if (resolved) stems.push(resolved)
   }
@@ -1271,7 +1281,7 @@ export function encodeForest(prepared, tiles = new Map()) {
 
   // SISC v2 orders: upright kind=0 trees first (`0..trees`), then upright non-trees (`trees..upright`),
   // then tilted/lying stems (`upright..upright+tilted`), followed by `far_mask`, followed by
-  // `(upright + tilted)` horizontal width scales, followed by the surveyed crowns (24 bytes each,
+  // `(upright + tilted)` horizontal width scales, followed by the surveyed crowns (32 bytes each,
   // of the first trees; their size and count at bytes 36 and 40).
   let uprightTrees = []
   const uprightOther = []
@@ -1295,11 +1305,11 @@ export function encodeForest(prepared, tiles = new Map()) {
   const maskOffset = 48 + uprightCount * 24 + tiltedCount * 32
   const widthOffset = maskOffset + mask.data.length
   const crownOffset = widthOffset + totalCount * 4
-  const { bytes, view } = block('SISC', crownOffset + shaped.length * 24, 2)
+  const { bytes, view } = block('SISC', crownOffset + shaped.length * CROWN_BYTES, 2)
   if (shaped.length) {
-    view.setUint32(36, 24, true)
+    view.setUint32(36, CROWN_BYTES, true)
     view.setUint32(40, shaped.length, true)
-    shaped.forEach((stem, i) => bytes.set(stem.crown, crownOffset + i * 24))
+    shaped.forEach((stem, i) => bytes.set(stem.crown, crownOffset + i * CROWN_BYTES))
   }
   view.setUint32(8, treeCount, true)
   view.setUint32(12, uprightCount, true)

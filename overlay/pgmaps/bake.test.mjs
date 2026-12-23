@@ -154,10 +154,10 @@ test('bakes >16 models with real SIPL kinds, mixed 32/64 resolution, voxel AO an
     assert(fernVis.nonzero > 50, 'foliage fern must have high baked leaf share')
     assert(spruceVis.nonzero > 50 && spruceVis.visColors > 12, 'spruce Image 3 must encode real varying visibility + leaf share')
 
-    // Reject > 64 models.
+    // Reject > 96 models.
     await assert.rejects(
-      bakePack({ models: Array.from({ length: 65 }, (_, i) => ({ ...base, id: `m${i}` })) }, dir, 'v'),
-      /1–64/,
+      bakePack({ models: Array.from({ length: 97 }, (_, i) => ({ ...base, id: `m${i}` })) }, dir, 'v'),
+      /1–96/,
     )
   } finally {
     await rm(dir, { recursive: true, force: true })

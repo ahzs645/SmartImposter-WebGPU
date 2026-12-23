@@ -1,0 +1,318 @@
+diff --git a/harness/src/techniques/forest/light.wgsl b/harness/src/techniques/forest/light.wgsl
+index bdf4af509345aadce13e2cc1887aa110fce4ec0d..a73624b0095af49ac912dc0a6ffa0635233ca051 100644
+--- a/harness/src/techniques/forest/light.wgsl
++++ b/harness/src/techniques/forest/light.wgsl
+@@ -22,7 +22,7 @@ struct Params {
+ }
+ 
+ @group(0) @binding(0) var<uniform> frame: Frame;
+-@group(0) @binding(1) var<uniform> variants: array<VariantInfo, 64>;
++@group(0) @binding(1) var<uniform> variants: array<VariantInfo, 96>;
+ @group(0) @binding(2) var<uniform> fu: ForestU;
+ @group(0) @binding(3) var<uniform> P: Params;
+ @group(0) @binding(4) var<uniform> cu: CanopyU;
+diff --git a/harness/src/techniques/forest/march.wgsl b/harness/src/techniques/forest/march.wgsl
+index ed02bef3a0281bc4b4c2f57b211067275f81b380..e4a51abcc2ffa88b4528d50f7954e96de9ab0a06 100644
+--- a/harness/src/techniques/forest/march.wgsl
++++ b/harness/src/techniques/forest/march.wgsl
+@@ -10,7 +10,7 @@
+ // Always on: the frame-bounds skip and the depth slabs (both picture-neutral, RESULTS-march.md).
+ 
+ @group(0) @binding(0) var<uniform> frame: Frame;
+-@group(0) @binding(1) var<uniform> variants: array<VariantInfo, 64>;
++@group(0) @binding(1) var<uniform> variants: array<VariantInfo, 96>;
+ @group(0) @binding(2) var<uniform> fu: ForestU;
+ @group(0) @binding(3) var atlas_albedo: texture_2d_array<f32>;
+ @group(0) @binding(4) var atlas_normal: texture_2d_array<f32>;
+diff --git a/harness/src/techniques/forest/mesh.wgsl b/harness/src/techniques/forest/mesh.wgsl
+index f8d402fed47b50ba410fe2513907afb5f258e582..f903cda6b45f5b0da45ac2024cd295b12fa69c90 100644
+--- a/harness/src/techniques/forest/mesh.wgsl
++++ b/harness/src/techniques/forest/mesh.wgsl
+@@ -33,7 +33,7 @@ struct TreeRec {
+ }
+ 
+ @group(0) @binding(0) var<uniform> frame: Frame;
+-@group(0) @binding(1) var<uniform> variants: array<VariantInfo, 64>;
++@group(0) @binding(1) var<uniform> variants: array<VariantInfo, 96>;
+ @group(0) @binding(2) var atlas_albedo: texture_2d_array<f32>;
+ @group(0) @binding(3) var atlas_normal: texture_2d_array<f32>;
+ @group(0) @binding(4) var atlas_depth: texture_2d_array<f32>;
+diff --git a/harness/src/techniques/shadows/build.wgsl b/harness/src/techniques/shadows/build.wgsl
+index b3b75a847e54d345656e6478448c9d4088cf8ea9..242802207c7c6fba2807d4dcf49e215d2d713cce 100644
+--- a/harness/src/techniques/shadows/build.wgsl
++++ b/harness/src/techniques/shadows/build.wgsl
+@@ -20,7 +20,7 @@ struct Build {
+ }
+ 
+ @group(0) @binding(0) var<uniform> B: Build;
+-@group(0) @binding(1) var<uniform> variants: array<VariantInfo, 64>;
++@group(0) @binding(1) var<uniform> variants: array<VariantInfo, 96>;
+ @group(0) @binding(2) var<storage, read> inst: array<u32>;
+ @group(0) @binding(3) var<storage, read_write> counts: array<atomic<u32>>;
+ @group(0) @binding(4) var<storage, read_write> tops: array<atomic<u32>>;
+diff --git a/harness/src/techniques/shadows/csm.wgsl b/harness/src/techniques/shadows/csm.wgsl
+index 7ca8cfa0476cf9d601ddfa412326827a09143ac0..51acc4262b63a7f088ee54eaddd2743041a99f84 100644
+--- a/harness/src/techniques/shadows/csm.wgsl
++++ b/harness/src/techniques/shadows/csm.wgsl
+@@ -21,7 +21,7 @@ struct Cascade {
+ }
+ 
+ @group(0) @binding(0) var<uniform> frame: Frame;
+-@group(0) @binding(1) var<uniform> variants: array<VariantInfo, 64>;
++@group(0) @binding(1) var<uniform> variants: array<VariantInfo, 96>;
+ @group(0) @binding(2) var<uniform> cascade: Cascade;
+ @group(0) @binding(3) var atlas_depth: texture_2d_array<f32>;
+ @group(0) @binding(4) var atlas_sampler: sampler;
+diff --git a/harness/src/techniques/shadows/gbuffer.wgsl b/harness/src/techniques/shadows/gbuffer.wgsl
+index 9531196a0926d14ca87d5d2f50657de3bac1d1dc..eec20d808246bf2ba99b5d1e198299c17bcb2527 100644
+--- a/harness/src/techniques/shadows/gbuffer.wgsl
++++ b/harness/src/techniques/shadows/gbuffer.wgsl
+@@ -14,7 +14,7 @@ struct VariantInfo {
+ }
+ 
+ @group(0) @binding(0) var<uniform> frame: Frame;
+-@group(0) @binding(1) var<uniform> variants: array<VariantInfo, 64>;
++@group(0) @binding(1) var<uniform> variants: array<VariantInfo, 96>;
+ @group(0) @binding(2) var atlas_albedo: texture_2d_array<f32>;
+ @group(0) @binding(3) var atlas_normal: texture_2d_array<f32>;
+ @group(0) @binding(4) var atlas_depth: texture_2d_array<f32>;
+diff --git a/harness/src/techniques/shadows/resolve.wgsl b/harness/src/techniques/shadows/resolve.wgsl
+index 677a9f52564e63eb37483a8a1488b50371169920..80af0f40b630c9c3b5ba7c1cca81df70ce644b81 100644
+--- a/harness/src/techniques/shadows/resolve.wgsl
++++ b/harness/src/techniques/shadows/resolve.wgsl
+@@ -34,7 +34,7 @@ struct Params {
+ }
+ 
+ @group(0) @binding(0) var<uniform> frame: Frame;
+-@group(0) @binding(1) var<uniform> variants: array<VariantInfo, 64>;
++@group(0) @binding(1) var<uniform> variants: array<VariantInfo, 96>;
+ @group(0) @binding(2) var<uniform> P: Params;
+ @group(0) @binding(3) var depth_tex: texture_depth_2d;
+ @group(0) @binding(4) var g_albedo: texture_2d<f32>;
+diff --git a/harness/src/techniques/t0_baseline.rs b/harness/src/techniques/t0_baseline.rs
+index 1ab327c12690482b251a948a11cb5b3363748eb6..9f01f297baafe8d6fc6394355e75a4d6bdf09b0e 100644
+--- a/harness/src/techniques/t0_baseline.rs
++++ b/harness/src/techniques/t0_baseline.rs
+@@ -40,7 +40,7 @@ struct VariantInfo {
+     trans: [f32; 4],
+ }
+ 
+-const MAX_VARIANTS: usize = 64;
++const MAX_VARIANTS: usize = 96;
+ 
+ pub struct Baseline {
+     pipeline: wgpu::RenderPipeline,
+diff --git a/harness/src/techniques/t0_baseline.wgsl b/harness/src/techniques/t0_baseline.wgsl
+index a923c67f2997e8cb349a755a176ba635c3f1a156..9724cdd53d319b29b826fa900db405e64201503c 100644
+--- a/harness/src/techniques/t0_baseline.wgsl
++++ b/harness/src/techniques/t0_baseline.wgsl
+@@ -15,7 +15,7 @@ struct VariantInfo {
+ }
+ 
+ @group(0) @binding(0) var<uniform> frame: Frame;
+-@group(0) @binding(1) var<uniform> variants: array<VariantInfo, 64>;
++@group(0) @binding(1) var<uniform> variants: array<VariantInfo, 96>;
+ @group(0) @binding(2) var atlas_albedo: texture_2d_array<f32>;
+ @group(0) @binding(3) var atlas_normal: texture_2d_array<f32>;
+ @group(0) @binding(4) var atlas_depth: texture_2d_array<f32>;
+diff --git a/harness/src/techniques/t5_canopy.rs b/harness/src/techniques/t5_canopy.rs
+index dcb311fbc8f45ee766db9d2771b64fc89e5c366b..b0e9a6ace0c65c3d541d50e9b5b4b7510a709b09 100644
+--- a/harness/src/techniques/t5_canopy.rs
++++ b/harness/src/techniques/t5_canopy.rs
+@@ -282,10 +282,10 @@ pub(crate) struct CanopyU {
+     pub(crate) sun: [f32; 4],
+     pub(crate) tab: [f32; 4],
+     pub(crate) tab2: [f32; 4],
+-    pub(crate) vars: [[f32; 8]; 64],
++    pub(crate) vars: [[f32; 8]; MAX_VARIANTS],
+ }
+ 
+-const MAX_VARIANTS: usize = 64;
++const MAX_VARIANTS: usize = 96;
+ 
+ struct Tile {
+     lo: Vec3,
+diff --git a/harness/src/techniques/t5_canopy_common.wgsl b/harness/src/techniques/t5_canopy_common.wgsl
+index 144df82d7a334408fd62dadc628e502f68b463d2..a2a209f828bc160a53ab9f3deacc71c86fa52578 100644
+--- a/harness/src/techniques/t5_canopy_common.wgsl
++++ b/harness/src/techniques/t5_canopy_common.wgsl
+@@ -18,7 +18,7 @@ struct CanopyU {
+     sun: vec4f,   // x tan of the sun's zenith angle, y, z the sun's horizontal direction (unit), w lit mode 4's extinction per crown crossed
+     tab: vec4f,   // tables: x view zenith steps, y azimuth steps, z offset of the lit table, w variants
+     tab2: vec4f,  // lit table: x cover steps, y view steps, z azimuth steps, w spare
+-    vars: array<VarInfo, 64>,
++    vars: array<VarInfo, 96>,
+ }
+ 
+ // The share of the trees that is still drawn at distance d (m).
+diff --git a/harness/src/techniques/t5_canopy_shade.wgsl b/harness/src/techniques/t5_canopy_shade.wgsl
+index 10c49a1cc851b828046c282c718741ef3ba390ed..2704f64c58b4a2cc23b231ea94985d0e49f5203c 100644
+--- a/harness/src/techniques/t5_canopy_shade.wgsl
++++ b/harness/src/techniques/t5_canopy_shade.wgsl
+@@ -387,8 +387,8 @@ fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+         let packed = u32(hit.w + 0.5);
+         look.seed = packed & 0x1FFFu;
+         look.dry = f32((packed >> 13u) & 15u) / 15.0;
+-        look.species_class = tables[i32(cu.tab.z) - 64 + variant].x;
+-        look.trans = tables[i32(cu.tab.z) - 64 + variant].yzw;
++        look.species_class = tables[i32(cu.tab.z) - 96 + variant].x;
++        look.trans = tables[i32(cu.tab.z) - 96 + variant].yzw;
+         var sun_vis = 1.0;
+         if (cu.opt0.x > 0.5) {
+             // (the desktop starts its shadow ray 0.05 m + 0.0002 x distance towards the sun)
+diff --git a/harness/src/techniques/t5_canopy_trees.wgsl b/harness/src/techniques/t5_canopy_trees.wgsl
+index 734e23e651c52cad0135436ce2551e0dc55bc66a..55fc3555a774463e0809387ff9893ed99dca7d3f 100644
+--- a/harness/src/techniques/t5_canopy_trees.wgsl
++++ b/harness/src/techniques/t5_canopy_trees.wgsl
+@@ -15,7 +15,7 @@ struct VariantInfo {
+ }
+ 
+ @group(0) @binding(0) var<uniform> frame: Frame;
+-@group(0) @binding(1) var<uniform> variants: array<VariantInfo, 64>;
++@group(0) @binding(1) var<uniform> variants: array<VariantInfo, 96>;
+ @group(0) @binding(2) var atlas_albedo: texture_2d_array<f32>;
+ @group(0) @binding(3) var atlas_normal: texture_2d_array<f32>;
+ @group(0) @binding(4) var atlas_depth: texture_2d_array<f32>;
+diff --git a/harness/src/techniques/t5_near.rs b/harness/src/techniques/t5_near.rs
+index 52adda28efb8c8c8bac0b49678df668ae30acdf8..2fe5b264020c0247b68e746f98f26e3f1b71aece 100644
+--- a/harness/src/techniques/t5_near.rs
++++ b/harness/src/techniques/t5_near.rs
+@@ -318,7 +318,7 @@ struct DrawArgs {
+     first_instance: u32,
+ }
+ 
+-const MAX_VARIANTS: usize = 64;
++const MAX_VARIANTS: usize = 96;
+ const MAX_TREES: usize = 8192;
+ /// The trans gain of the desktop's species table (renderer.rs TRANS_GAIN).
+ const TRANS_GAIN: f32 = 8.0;
+diff --git a/harness/src/techniques/t5_near.wgsl b/harness/src/techniques/t5_near.wgsl
+index f3da273cd2d1a20b35a15aa31ad72a4a8900982e..743d6c638b51c233cc51e2dc8cf05d1e13e8eb56 100644
+--- a/harness/src/techniques/t5_near.wgsl
++++ b/harness/src/techniques/t5_near.wgsl
+@@ -56,7 +56,7 @@ struct TreeRec {
+ }
+ 
+ @group(0) @binding(0) var<uniform> frame: Frame;
+-@group(0) @binding(1) var<uniform> variants: array<VariantInfo, 64>;
++@group(0) @binding(1) var<uniform> variants: array<VariantInfo, 96>;
+ @group(0) @binding(2) var atlas_albedo: texture_2d_array<f32>;
+ @group(0) @binding(3) var atlas_normal: texture_2d_array<f32>;
+ @group(0) @binding(4) var atlas_depth: texture_2d_array<f32>;
+diff --git a/harness/src/techniques/tf_far.rs b/harness/src/techniques/tf_far.rs
+index 5b1fc2c0f343d0f71f288328d394bc1414dfab99..6811d7e6a845f7a96f1a656c2b6a1f0cabef5de1 100644
+--- a/harness/src/techniques/tf_far.rs
++++ b/harness/src/techniques/tf_far.rs
+@@ -31,7 +31,7 @@ pub const ENTRY: Entry = Entry {
+     create: |ctx, world| Box::new(Far::new(ctx, world)),
+ };
+ 
+-const MAX_VARIANTS: usize = 64;
++const MAX_VARIANTS: usize = 96;
+ const RANK_BITS: u32 = 13;
+ const HGRID: usize = 17;
+ 
+diff --git a/harness/src/techniques/tf_far_bake.wgsl b/harness/src/techniques/tf_far_bake.wgsl
+index 426acf05cc17ce21b1d99f16f594928bd4764a82..ede1436b3a9f6232796ec2f7d565433f9e374148 100644
+--- a/harness/src/techniques/tf_far_bake.wgsl
++++ b/harness/src/techniques/tf_far_bake.wgsl
+@@ -24,7 +24,7 @@ struct BakeU {
+ }
+ 
+ @group(0) @binding(0) var<uniform> frame: Frame;
+-@group(0) @binding(1) var<uniform> variants: array<VariantInfo, 64>;
++@group(0) @binding(1) var<uniform> variants: array<VariantInfo, 96>;
+ @group(0) @binding(2) var<uniform> bake: BakeU;
+ @group(0) @binding(3) var atlas_albedo: texture_2d_array<f32>;
+ @group(0) @binding(4) var atlas_normal: texture_2d_array<f32>;
+diff --git a/harness/src/techniques/tf_far_core.wgsl b/harness/src/techniques/tf_far_core.wgsl
+index fb6b27519e18f8463273deacf0ff2a57efd55dc1..03b9cbc3ad28ee95f6e12f4fb7e8814b334abc86 100644
+--- a/harness/src/techniques/tf_far_core.wgsl
++++ b/harness/src/techniques/tf_far_core.wgsl
+@@ -45,7 +45,7 @@ struct FarU {
+ }
+ 
+ @group(0) @binding(0) var<uniform> frame: Frame;
+-@group(0) @binding(1) var<uniform> variants: array<VariantInfo, 64>;
++@group(0) @binding(1) var<uniform> variants: array<VariantInfo, 96>;
+ @group(0) @binding(2) var<uniform> far: FarU;
+ @group(0) @binding(3) var<storage, read> tiles: array<TileInfo>;
+ @group(0) @binding(4) var<storage, read> records: array<u32>;
+diff --git a/harness/src/techniques/tm_march.rs b/harness/src/techniques/tm_march.rs
+index 814e6e3a5686592aba3315e403cf4d979dec29c1..ec5e8db31cff9835852c64ad674a4dedfc501da2 100644
+--- a/harness/src/techniques/tm_march.rs
++++ b/harness/src/techniques/tm_march.rs
+@@ -157,7 +157,7 @@ struct VariantInfo {
+     bmax: [f32; 4],
+ }
+ 
+-const MAX_VARIANTS: usize = 64;
++const MAX_VARIANTS: usize = 96;
+ 
+ #[repr(C)]
+ #[derive(Clone, Copy, Pod, Zeroable)]
+diff --git a/harness/src/techniques/tm_march.wgsl b/harness/src/techniques/tm_march.wgsl
+index 7c261acaa897e73f984ff07ce24a4bf3e6bc70af..c4d610dc1363214713a90c7ed370a605961346bf 100644
+--- a/harness/src/techniques/tm_march.wgsl
++++ b/harness/src/techniques/tm_march.wgsl
+@@ -29,7 +29,7 @@ struct MarchParams {
+ }
+ 
+ @group(0) @binding(0) var<uniform> frame: Frame;
+-@group(0) @binding(1) var<uniform> variants: array<VariantInfo, 64>;
++@group(0) @binding(1) var<uniform> variants: array<VariantInfo, 96>;
+ @group(0) @binding(2) var<uniform> mp: MarchParams;
+ @group(0) @binding(3) var atlas_albedo: texture_2d_array<f32>;
+ @group(0) @binding(4) var atlas_normal: texture_2d_array<f32>;
+diff --git a/harness/src/techniques/ts_shadows.rs b/harness/src/techniques/ts_shadows.rs
+index 09f9f657381a05c164efe5a833230e014d81f03e..8d54dd5f58f6b4111fb61642f48a07eb5193b893 100644
+--- a/harness/src/techniques/ts_shadows.rs
++++ b/harness/src/techniques/ts_shadows.rs
+@@ -72,7 +72,7 @@ pub struct Params {
+     pub cascade_far: [f32; 4],
+ }
+ 
+-const MAX_VARIANTS: usize = 64;
++const MAX_VARIANTS: usize = 96;
+ 
+ /// What the page's address asks for.
+ #[derive(Clone, Debug)]
+diff --git a/harness/src/techniques/ts_splats.rs b/harness/src/techniques/ts_splats.rs
+index fed853c8ce9e94e0d60219cd3389e6fc68ccc0a8..221a3be158800e8d6c1971e71d1ee81fcfd60a94 100644
+--- a/harness/src/techniques/ts_splats.rs
++++ b/harness/src/techniques/ts_splats.rs
+@@ -419,7 +419,7 @@ impl Splats {
+         drop(splat);
+         drop(imp);
+ 
+-        let mut infos = vec![VariantInfo::zeroed(); 64];
++        let mut infos = vec![VariantInfo::zeroed(); 96];
+         let mut variant_frame = Vec::new();
+         for (i, (v, a)) in world.variants.iter().zip(&world.atlases.places).enumerate() {
+             infos[i] = VariantInfo {
+diff --git a/harness/src/techniques/ts_splats_common.wgsl b/harness/src/techniques/ts_splats_common.wgsl
+index 09b26307c9945e2e109bb31f75d82f85ba15ed18..873e8b416174a9e3fc16f6e56bfd621a9f9c4e4c 100644
+--- a/harness/src/techniques/ts_splats_common.wgsl
++++ b/harness/src/techniques/ts_splats_common.wgsl
+@@ -33,7 +33,7 @@ struct Params {
+ 
+ @group(0) @binding(0) var<uniform> frame: Frame;
+ @group(0) @binding(1) var<uniform> P: Params;
+-@group(0) @binding(2) var<uniform> variants: array<VariantInfo, 64>;
++@group(0) @binding(2) var<uniform> variants: array<VariantInfo, 96>;
+ @group(0) @binding(3) var<storage, read> surfels: array<vec4u>;
+ @group(0) @binding(4) var<storage, read> inst: array<u32>;      // 6 words per splat plant
+ @group(0) @binding(5) var atlas_albedo: texture_2d_array<f32>;
+diff --git a/harness/src/techniques/tz_forest.rs b/harness/src/techniques/tz_forest.rs
+index ee2d7862a6b5eb062bf94cfaee378d468ac2a1dd..5927f846269fac040fca277a4c35914c91a685a2 100644
+--- a/harness/src/techniques/tz_forest.rs
++++ b/harness/src/techniques/tz_forest.rs
+@@ -148,7 +148,7 @@ struct ForestU {
+     thin: [f32; 4],
+ }
+ 
+-const MAX_VARIANTS: usize = 64;
++const MAX_VARIANTS: usize = 96;
+ const TRANS_GAIN: f32 = 8.0;
+ 
+ fn pack_yaw_scale(yaw: f32, scale: f32) -> u32 {
