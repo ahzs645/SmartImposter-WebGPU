@@ -9,7 +9,7 @@ const CAPABILITIES = ['forest-light-v1', 'packed-arrays', 'packed-arrays-v2', 's
   'live-tree-tiles-v1', 'tree-tile-route-v1', 'viewing-gap-v1', 'render-options-v1', 'bc-species-v1',
   'live-frames-v1', 'scene-meshes-v1', 'snow-runs-v1', 'frame-points-v1', 'ground-marks-v1', 'mesh-shapes-v1',
   'canopy-snow-v1', 'light-colour-v1', 'auto-exposure-v1', 'night-light-v1',
-  'frame-lamps-v1', 'sky-stars-v1']
+  'frame-lamps-v1', 'sky-stars-v1', 'crown-profiles-v1']
 const TECHNIQUE = 'forest'
 const MAX_PIXELS = 1_300_000
 const options = new URL(import.meta.url).searchParams

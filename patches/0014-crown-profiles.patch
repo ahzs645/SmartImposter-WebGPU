@@ -1,0 +1,552 @@
+diff --git a/harness/src/pack.rs b/harness/src/pack.rs
+index 062b129f698900a2740b72c22241a421f939053c..1695c5474e142b319ca71862b02005b2758ee2d6 100644
+--- a/harness/src/pack.rs
++++ b/harness/src/pack.rs
+@@ -274,10 +274,22 @@ pub struct Scene {
+     pub forest_radius: f32,
+     pub far_res: usize,
+     widths: Option<Vec<f32>>,
++    crowns: Vec<CrownShape>,
+ }
+ 
+ const SCENE_HEADER: usize = 48;
+ 
++/// A surveyed crown (forest/shared.wgsl crown_factor): three rows, low to high, of eight sectors
++/// anticlockwise from east, each a byte of `MAX_CROWN_FACTOR` / 255; then the largest of them.
++#[repr(C)]
++#[derive(Clone, Copy, Pod, Zeroable)]
++pub struct CrownShape {
++    pub factors: [u32; 6],
++    pub most: f32,
++    pub spare: u32,
++}
++const MAX_CROWN_FACTOR: f32 = 4.0;
++
+ impl Scene {
+     pub fn parse(bytes: Vec<u8>) -> Result<Self, String> {
+         let b = &bytes;
+@@ -305,7 +317,20 @@ impl Scene {
+         if (b.as_ptr() as usize) % 4 != 0 {
+             return Err("scene bytes are not 4-byte aligned".into());
+         }
+-        Ok(Scene { bytes, fixed_mask: None, trees, upright, tilted, forest_radius, far_res, widths })
++        // PGMaps' surveyed crowns follow the widths: one record for each of the first trees.
++        let shaped = if has_widths { u32_at(b, 40) as usize } else { 0 };
++        let mut crowns = Vec::new();
++        if shaped > 0 {
++            let start = width_offset + (upright + tilted) * 4;
++            if u32_at(b, 36) != 24 || shaped > trees || shaped > 0xFFFF || b.len() != start + shaped * 24 {
++                return Err("scene: invalid crown shapes".into());
++            }
++            crowns.extend(b[start..].chunks_exact(24).map(|c| {
++                let most = c.iter().copied().max().unwrap_or(0) as f32 * (MAX_CROWN_FACTOR / 255.0);
++                CrownShape { factors: std::array::from_fn(|k| u32_at(c, k * 4)), most: most.max(1.0), spare: 0 }
++            }));
++        }
++        Ok(Scene { bytes, fixed_mask: None, trees, upright, tilted, forest_radius, far_res, widths, crowns })
+     }
+ 
+     /// A tile update has SISC v2 records and widths, and zero mask resolution.
+@@ -325,6 +350,12 @@ impl Scene {
+     /// PGMaps stores an independent horizontal scale after the common pack's mask.
+     pub fn has_widths(&self) -> bool { self.widths.is_some() }
+ 
++    /// The surveyed crowns, of the first trees in the pack's order.
++    pub fn crowns(&self) -> &[CrownShape] { &self.crowns }
++
++    /// How much wider than its drawing a plant can reach (1 without a surveyed crown).
++    pub fn crown_growth(&self, index: usize) -> f32 { self.crowns.get(index).map_or(1.0, |c| c.most) }
++
+     pub fn width_scale(&self, index: usize, height_scale: f32) -> f32 {
+         self.widths.as_ref().map_or(height_scale, |values| values[index])
+     }
+diff --git a/harness/src/techniques/forest/light.wgsl b/harness/src/techniques/forest/light.wgsl
+index 89cdc02b31fdff5c3edd31994f102c6579a0865f..7508fb7f276cb9f0e4221e5700fa88f8d5f90e06 100644
+--- a/harness/src/techniques/forest/light.wgsl
++++ b/harness/src/techniques/forest/light.wgsl
+@@ -77,6 +77,24 @@ var<private> n_boxes: u32;
+ var<private> n_marches: u32;
+ var<private> n_reads: u32;
+ 
++// A shadow ray's factor through a surveyed crown (shared.wgsl crown_ray).
++fn shaped_sun(crown: u32, lo: vec3f, hi: vec3f, rot: mat3x3f, o: vec3f, d: vec3f) -> f32 {
++    let k = (u32(fu.lod.z) + (crown - 1u) * 2u) * 4u;
++    let a = vec4u(inst[k], inst[k + 1u], inst[k + 2u], inst[k + 3u]);
++    let b = vec4u(inst[k + 4u], inst[k + 5u], inst[k + 6u], 1u);
++    let g = shape_growth(b);
++    let wide = vec3f(g, 1.0, g);
++    let inv = 1.0 / select(d, vec3f(1e-9), abs(d) < vec3f(1e-9));
++    let sa = (lo * wide - o) * inv;
++    let sb = (hi * wide - o) * inv;
++    let s0 = min(sa, sb);
++    let s1 = max(sa, sb);
++    let t0 = max(max(max(s0.x, s0.y), s0.z), 0.0);
++    let t1 = min(min(s1.x, s1.y), s1.z);
++    if (t0 >= t1) { return 1.0; }
++    return crown_ray(a, b, rot, lo, hi, o, d, t0, t1);
++}
++
+ fn rand(tree: u32, channel: u32) -> f32 {
+     return rnd01(px_seed ^ pcg(tree * 97u + channel));
+ }
+diff --git a/harness/src/techniques/forest/live.rs b/harness/src/techniques/forest/live.rs
+index 804ae72ebd253b1937b98558b62c1719e41a090f..2409d9fc47de034f7e4faa5e871fd4e5a54174af 100644
+--- a/harness/src/techniques/forest/live.rs
++++ b/harness/src/techniques/forest/live.rs
+@@ -50,7 +50,7 @@ impl LiveGrid {
+         // A cell owns every box intersecting it, including trees whose bases
+         // are in another leaf. Re-bin only insertions. Handle deletions by
+         // visiting the old references, so an empty cell loses its old top.
+-        let boxes = plant_boxes(inst, world.variants);
++        let boxes = plant_boxes(inst, world.variants, world.scene.crowns());
+         let mut adds = Vec::new();
+         let at = |x: f32, origin: f32| ((x - origin) / g.cell).floor() as usize;
+         for i in inserted {
+diff --git a/harness/src/techniques/forest/march.wgsl b/harness/src/techniques/forest/march.wgsl
+index ab1970f21d3a78cb8e6e0ed86e588d8c89bd93cb..9a1a96340341230c00df8f7d346be38cd086740b 100644
+--- a/harness/src/techniques/forest/march.wgsl
++++ b/harness/src/techniques/forest/march.wgsl
+@@ -30,6 +30,8 @@ struct VsOut {
+     @location(3) @interpolate(flat) z_axis: vec3f,
+     @location(4) @interpolate(flat) ids: vec3u,      // variant, plant data, plant number (pack order)
+     @location(5) @interpolate(flat) misc: vec4f,     // scale, distance to the centre, the mesh's share, -
++    @location(6) @interpolate(flat) crown_a: vec4u,  // its surveyed crown (shared.wgsl crown_factor)
++    @location(7) @interpolate(flat) crown_b: vec4u,  // (w 1: it has one)
+ }
+ 
+ fn arc(n: vec3f, v: vec3f) -> vec3f {
+@@ -80,11 +82,12 @@ struct PlantIn {
+     tilt: vec2f,
+     plant: u32,
+     size: vec2f,
++    crown: u32,
+ }
+ fn read_plant(vi: u32, pair: vec2u) -> PlantIn {
+     let a = records[pair.x * 2u];
+     let b = records[pair.x * 2u + 1u];
+-    return PlantIn(vi, bitcast<vec3f>(a.xyz), a.w, b.x, unpack2x16snorm(b.y), pair.y, bitcast<vec2f>(b.zw));
++    return PlantIn(vi, bitcast<vec3f>(a.xyz), a.w, b.x, unpack2x16snorm(b.y), pair.y, bitcast<vec2f>(b.zw), select(0u, a.w >> 16u, bitcast<f32>(b.z) > 0.0));
+ }
+ 
+ fn plant_out(p: PlantIn) -> VsOut {
+@@ -100,6 +103,13 @@ fn plant_out(p: PlantIn) -> VsOut {
+     o.y_axis = pl.rot[1];
+     o.z_axis = pl.rot[2];
+     o.ids = vec3u(vid, p.data, p.plant);
++    o.crown_a = vec4u(0u);
++    o.crown_b = vec4u(0u);
++    if (p.crown > 0u) {
++        let at = u32(fu.lod.z) + (p.crown - 1u) * 2u;
++        o.crown_a = records[at];
++        o.crown_b = vec4u(records[at + 1u].xyz, 1u);
++    }
+     var gone = gap_hides(frame, p.pos, (info.bmax.x - info.bmin.x) * pl.scale.x * 0.5);
+     // the far field's tree (its test, on the scale its record holds)
+     if (info.bmax.w > 0.5) {
+@@ -131,7 +141,8 @@ fn vs_box(@builtin(vertex_index) vi: u32, @location(0) pair: vec2u) -> VsOut {
+         return o;
+     }
+     let info = variants[o.ids.x];
+-    let q = mix(info.bmin.xyz, info.bmax.xyz, box_corner(p.vi));
++    let g = shape_growth(o.crown_b);
++    let q = mix(info.bmin.xyz, info.bmax.xyz, box_corner(p.vi)) * vec3f(g, 1.0, g);
+     let rot = mat3x3f(o.x_axis, o.y_axis, o.z_axis);
+     o.clip = frame.view_proj * vec4f(p.pos + rot * (q * o.misc.xwx) - frame.cam_pos.xyz, 1.0);
+     return o;
+@@ -148,8 +159,9 @@ fn vs_rect(@builtin(vertex_index) vi: u32, @location(0) pair: vec2u) -> VsOut {
+     let info = variants[o.ids.x];
+     let scale = o.misc.xwx;
+     let corner = vec2f(f32(p.vi & 1u), f32(p.vi >> 1u)) * 2.0 - 1.0;
+-    let half = 0.5 * (info.bmax.xyz - info.bmin.xyz) * scale;
+-    let mid = 0.5 * (info.bmax.xyz + info.bmin.xyz) * scale;
++    let g = shape_growth(o.crown_b);
++    let half = 0.5 * (info.bmax.xyz - info.bmin.xyz) * scale * vec3f(g, 1.0, g);
++    let mid = 0.5 * (info.bmax.xyz + info.bmin.xyz) * scale * vec3f(g, 1.0, g);
+     let to_cam = o.origin * scale - mid;
+     let dist = length(to_cam);
+     let v = to_cam / dist;
+@@ -305,12 +317,26 @@ fn fs(v: VsOut) -> MarchOut {
+     let info = variants[v.ids.x];
+     let px = vec2u(v.clip.xy);
+     let plant = v.ids.z;
+-    let scale = v.misc.xwx;
++    var scale = v.misc.xwx;
+     let rot = mat3x3f(v.x_axis, v.y_axis, v.z_axis);
+ 
+     let dir = normalize(ray_through(v.clip.xy + fu.jit.xy));
+-    let o = v.origin;
+-    let d = (dir * rot) / scale;
++    var o = v.origin;
++    var d = (dir * rot) / scale;
++    if (v.crown_b.w != 0u) {
++        // the straight ray through the drawing that meets the shaped crown's outline here
++        let g = shape_growth(v.crown_b);
++        let wide = vec3f(g, 1.0, g);
++        let sa = (info.bmin.xyz * wide - o) / d;
++        let sb = (info.bmax.xyz * wide - o) / d;
++        let s0 = min(sa, sb);
++        let s1 = max(sa, sb);
++        let f = crown_ray(v.crown_a, v.crown_b, rot, info.bmin.xyz, info.bmax.xyz, o, d,
++            max(max(max(s0.x, s0.y), s0.z), 0.0), min(min(s1.x, s1.y), s1.z));
++        o = vec3f(o.x / f, o.y, o.z / f);
++        d = vec3f(d.x / f, d.y, d.z / f);
++        scale = vec3f(scale.x * f, scale.y, scale.z * f);
++    }
+     let inv = 1.0 / d;
+     let ta = (info.bmin.xyz - o) * inv;
+     let tb = (info.bmax.xyz - o) * inv;
+diff --git a/harness/src/techniques/forest/mesh.wgsl b/harness/src/techniques/forest/mesh.wgsl
+index 4dd646e6233e4c1f4d08d151fcb341bea8560889..f17241edc6079b8899630e0db8d9f0d06827619f 100644
+--- a/harness/src/techniques/forest/mesh.wgsl
++++ b/harness/src/techniques/forest/mesh.wgsl
+@@ -27,6 +27,8 @@ struct TreeRec {
+     plant: u32,
+     first_part: u32,
+     width: f32,
++    crown_a: vec4u, // its surveyed crown (shared.wgsl crown_factor; b.w 1: it has one)
++    crown_b: vec4u,
+ }
+ 
+ @group(0) @binding(0) var<uniform> frame: Frame;
+@@ -156,7 +158,13 @@ fn vs_mesh(v: MeshIn) -> MeshOut {
+     let n_plant = vec3f(dot(part.m0.xyz, n_obj), dot(part.m1.xyz, n_obj), dot(part.m2.xyz, n_obj));
+     let rot = plant_rot(tree.yaw, vec2f(tree.up_x, tree.up_z));
+     let dimensions = vec3f(tree.width, tree.scale, tree.width);
+-    let world = tree.pos + rot * (p_plant * dimensions);
++    var shaped = p_plant;
++    if (tree.crown_b.w != 0u) {
++        let f = crown_factor(tree.crown_a, tree.crown_b, (rot * vec3f(p_plant.x, 0.0, p_plant.z)).xz, p_plant.y / info.bmax.y);
++        let k = mix(1.0, f, crown_tip(length(p_plant.xz) / (info.bmax.x - info.bmin.x)));
++        shaped = vec3f(p_plant.x * k, p_plant.y, p_plant.z * k);
++    }
++    let world = tree.pos + rot * (shaped * dimensions);
+     let centre_w = tree.pos + rot * (info.center_radius.xyz * dimensions);
+     let to_cam = frame.cam_pos.xyz - centre_w;
+     let dist = length(to_cam);
+diff --git a/harness/src/techniques/forest/near.rs b/harness/src/techniques/forest/near.rs
+index 329b6959e407d337d457bbbf367d5aba8f829225..94485210c9fb36ba2a4724d172e4d1a3eae4eecc 100644
+--- a/harness/src/techniques/forest/near.rs
++++ b/harness/src/techniques/forest/near.rs
+@@ -8,7 +8,7 @@
+ use super::near_data as data;
+ use super::G_FORMATS;
+ use crate::gpu::{Ctx, FrameInfo};
+-use crate::pack::variant_of;
++use crate::pack::{variant_of, CrownShape};
+ use crate::techniques::World;
+ use bytemuck::{Pod, Zeroable};
+ use glam::{Mat3, Vec3};
+@@ -29,6 +29,7 @@ struct TreeRec {
+     plant: u32,
+     first_part: u32,
+     width: f32,
++    crown: CrownShape,
+ }
+ 
+ #[repr(C)]
+@@ -526,18 +527,21 @@ impl Meshes {
+             if fade <= 0.0 {
+                 return;
+             }
+-            let r_tree = v.radius * extent;
++            // (a surveyed crown moves its parts outwards by at most this)
++            let margin = (world.scene.crown_growth(i) - 1.0) * v.radius * width;
++            let r_tree = v.radius * extent + margin;
+             let inside = frame.planes.iter().map(|p| p.truncate().dot(centre) + p.w).fold(f32::MAX, f32::min);
+             if inside < -r_tree {
+                 return;
+             }
+             let whole = inside >= r_tree;
+             let slot = trees.len() as u32;
+-            trees.push(TreeRec { pos: pos.to_array(), scale, yaw, up_x, up_z, fade, data, plant: pi, first_part: vm.first_part, width });
++            let crown = world.scene.crowns().get(i).map_or(CrownShape::zeroed(), |c| CrownShape { spare: 1, ..*c });
++            trees.push(TreeRec { pos: pos.to_array(), scale, yaw, up_x, up_z, fade, data, plant: pi, first_part: vm.first_part, width, crown });
+             for (kk, part) in vm.parts.iter().enumerate() {
+                 let c = pos + rot * (part.centre * axes);
+                 let r = part.radius * extent;
+-                if !whole && !frame.sphere_visible(c, r) {
++                if !whole && !frame.sphere_visible(c, r + margin) {
+                     continue;
+                 }
+                 let dd = (c.distance(cam) - r).max(0.05);
+diff --git a/harness/src/techniques/forest/shared.wgsl b/harness/src/techniques/forest/shared.wgsl
+index 15d802183aca8bdbaae00c98a08cfeafa0bb87f2..5068323e263aa74054a855b4c26d80888443db9f 100644
+--- a/harness/src/techniques/forest/shared.wgsl
++++ b/harness/src/techniques/forest/shared.wgsl
+@@ -34,7 +34,7 @@ struct VariantInfo {
+ struct ForestU {
+     jit: vec4f,     // xy: where in the pixel this frame's ray goes, from its centre (pixels, x right, y down)
+     hand: vec4f,    // x far-field handover (crown frame px), y its half band (fraction), z smallest scale, w scale step (the far records' quantisation)
+-    lod: vec4f,     // x mesh distance (m), y band (m), z -, w alpha cutoff
++    lod: vec4f,     // x mesh distance (m), y band (m), z where the surveyed crowns start in the plants' buffer (vec4u), w alpha cutoff
+     mode: vec4u,    // x leaf mode, y dissolve mode, z flags, w -
+     shadow: vec4f,  // x traced shadows to (m), y canopy shadows from (m), z ground sky light (0 stand-in, 1 the canopy's gap fraction), w shadows (0 none, 1 canopy only, 2 traced + canopy)
+     thin: vec4f,    // x 1 = trees thinned and the model fills, y z the ramp (m), w -
+@@ -46,6 +46,35 @@ const BAND_MESH: u32 = 1u;
+ const BAND_MARCH: u32 = 2u;
+ const BAND_FAR: u32 = 3u;
+ 
++// ---- surveyed crowns (pack.rs CrownShape). A shaped tree is its drawing with every point moved
++// straight out from the stem, or in, by the factor of its own height and compass bearing. The stem
++// keeps its girth. Meshes move their vertices so; a ray that stays straight in the drawing takes the
++// factor where it passes nearest the stem, which is where it meets the crown's outline.
++fn crown_byte(word: u32, i: u32) -> f32 { return f32((word >> ((i & 3u) * 8u)) & 0xFFu) * (4.0 / 255.0); }
++fn crown_row(lo: u32, hi: u32, angle: f32) -> f32 {
++    let i = u32(floor(angle)) & 7u;
++    let j = (i + 1u) & 7u;
++    return mix(crown_byte(select(lo, hi, i > 3u), i), crown_byte(select(lo, hi, j > 3u), j), fract(angle));
++}
++// `out`: from the stem, in the world's (east, south); `share`: the height as a share of the tree's.
++fn crown_factor(a: vec4u, b: vec4u, out: vec2f, share: f32) -> f32 {
++    let angle = atan2(-out.y, out.x) * 1.2732395447 + 8.0;
++    let band = clamp((share - 0.375) * 4.0, 0.0, 2.0);
++    let mid = crown_row(a.z, a.w, angle);
++    if (band < 1.0) { return mix(crown_row(a.x, a.y, angle), mid, band); }
++    return mix(mid, crown_row(b.x, b.y, angle), band - 1.0);
++}
++// The share of the factor a point takes `r` crown widths (of the drawing) from the stem.
++fn crown_tip(r: f32) -> f32 { return smoothstep(0.035, 0.16, r); }
++fn shape_growth(b: vec4u) -> f32 { return max(bitcast<f32>(b.z), 1.0); }
++// The factor of the ray o + d t (the drawing's space, before the shape) between t0 and t1.
++fn crown_ray(a: vec4u, b: vec4u, rot: mat3x3f, lo: vec3f, hi: vec3f, o: vec3f, d: vec3f, t0: f32, t1: f32) -> f32 {
++    let t = clamp(-dot(o.xz, d.xz) / max(dot(d.xz, d.xz), 1e-12), t0, max(t0, t1));
++    let p = o + d * t;
++    let f = max(crown_factor(a, b, (rot * vec3f(p.x, 0.0, p.z)).xz, p.y / hi.y), 0.05);
++    return mix(1.0, f, crown_tip(length(p.xz) / (f * (hi.x - lo.x))));
++}
++
+ struct GOut {
+     @location(0) a: vec4f,
+     @location(1) n: vec4f,
+diff --git a/harness/src/techniques/shadows/build.rs b/harness/src/techniques/shadows/build.rs
+index 2e6214f24e7d8a7b1aa0e40b235fed4cb6ea82a0..04968c04d55f397f2b07eb202ef6aa81abc1e930 100644
+--- a/harness/src/techniques/shadows/build.rs
++++ b/harness/src/techniques/shadows/build.rs
+@@ -3,7 +3,7 @@
+ 
+ use super::{now_ms, Instance, Opts, Params};
+ use crate::gpu::Ctx;
+-use crate::pack::{variant_of, Variant};
++use crate::pack::{variant_of, CrownShape, Variant};
+ use std::cell::{Cell, RefCell};
+ use std::rc::Rc;
+ 
+@@ -16,10 +16,11 @@ const MARGIN: f32 = 0.05;
+ pub struct Boxes<'a> {
+     inst: &'a [Instance],
+     variants: &'a [Variant],
++    crowns: &'a [CrownShape],
+ }
+ 
+-pub fn plant_boxes<'a>(inst: &'a [Instance], variants: &'a [Variant]) -> Boxes<'a> {
+-    Boxes { inst, variants }
++pub fn plant_boxes<'a>(inst: &'a [Instance], variants: &'a [Variant], crowns: &'a [CrownShape]) -> Boxes<'a> {
++    Boxes { inst, variants, crowns }
+ }
+ 
+ impl Boxes<'_> {
+@@ -34,7 +35,11 @@ impl Boxes<'_> {
+         let v = &self.variants[variant_of(p.data)];
+         let yaw = (p.yaw_scale & 0xFFFF) as f32 * (std::f32::consts::TAU / 65536.0);
+         let packed = (p.yaw_scale >> 16) as f32 * (4.0 / 65535.0);
+-        let [width, height] = if p.size[0] > 0.0 { p.size } else { [packed; 2] };
++        let [mut width, height] = if p.size[0] > 0.0 { p.size } else { [packed; 2] };
++        // (a record with its own sizes keeps the number of its surveyed crown there)
++        if p.size[0] > 0.0 && p.yaw_scale >> 16 > 0 {
++            width *= self.crowns[(p.yaw_scale >> 16) as usize - 1].most;
++        }
+         if p.tilt != [0, 0] {
+             // lying on a slope: the sphere around its base that holds the box however it is turned
+             let far = v.bmin.abs().max(v.bmax.abs()).length() * width.max(height) + MARGIN;
+diff --git a/harness/src/techniques/shadows/resolve.wgsl b/harness/src/techniques/shadows/resolve.wgsl
+index b20a84e22dfc69a747a105e1bc6cbd55556b44ec..677a9f52564e63eb37483a8a1488b50371169920 100644
+--- a/harness/src/techniques/shadows/resolve.wgsl
++++ b/harness/src/techniques/shadows/resolve.wgsl
+@@ -86,6 +86,9 @@ fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+     return vec4f(p, 0.0, 1.0);
+ }
+ 
++// (only the forest's plants can have a surveyed crown: forest/light.wgsl has its own of these)
++fn shaped_sun(crown: u32, lo: vec3f, hi: vec3f, rot: mat3x3f, o: vec3f, d: vec3f) -> f32 { return 1.0; }
++
+ // ------------------------------------------------------------------ the desktop's shadow march
+ 
+ fn in_frame(uv: vec2f) -> bool { return all(uv >= vec2f(0.0)) && all(uv <= vec2f(1.0)); }
+@@ -218,6 +221,7 @@ struct Plant {
+     scale: vec3f,
+     rot: mat3x3f,
+     data: u32,
++    crown: u32, // the number of its surveyed crown (0: none)
+ }
+ 
+ // Plant `ti`'s record: where it stands and how it is turned (the G-buffer pass's own unpacking).
+@@ -246,6 +250,7 @@ fn plant(ti: u32) -> Plant {
+     p.scale = select(vec3f(scale), size.xyx, size.x > 0.0);
+     p.rot = mat3x3f(x_axis, y_axis, z_axis);
+     p.data = inst[k + 4u];
++    p.crown = select(0u, packed >> 16u, size.x > 0.0);
+     return p;
+ }
+ 
+@@ -375,8 +380,13 @@ fn tree_vis(ti: u32, o: vec3f, t_lo: f32, t_hi: f32) -> f32 {
+     if (gap_hides(frame, pos, (info.bmax.x - info.bmin.x) * scale.x * 0.5)) { return 1.0; }
+     let L = frame.sun_dir.xyz;
+     // plant space, not normalised: t is the world's
+-    let op = ((o - pos) * rot) / scale;
++    var op = ((o - pos) * rot) / scale;
+     var dp = (L * rot) / scale;
++    if (pl.crown > 0u) {
++        let f = shaped_sun(pl.crown, info.bmin.xyz, info.bmax.xyz, rot, op, dp);
++        op = vec3f(op.x / f, op.y, op.z / f);
++        dp = vec3f(dp.x / f, dp.y, dp.z / f);
++    }
+     dp = select(dp, vec3f(1e-9), abs(dp) < vec3f(1e-9));
+     let inv = 1.0 / dp;
+     let ta = (info.bmin.xyz - op) * inv;
+diff --git a/harness/src/techniques/ts_shadows.rs b/harness/src/techniques/ts_shadows.rs
+index 418a9ff31e230548c0227623be9cf1eef89b2b4d..09f9f657381a05c164efe5a833230e014d81f03e 100644
+--- a/harness/src/techniques/ts_shadows.rs
++++ b/harness/src/techniques/ts_shadows.rs
+@@ -252,7 +252,7 @@ impl Shadows {
+         let dummy = |label: &str| ctx.buffer_with(label, storage, &[0u8; 64]);
+         let (mut cell_start, mut cell_items, mut cell_hmax, mut bvh_nodes) = (None, None, None, None);
+         let mut gpu_build = None;
+-        let boxes = build::plant_boxes(&inst, world.variants);
++        let boxes = build::plant_boxes(&inst, world.variants, &[]);
+         match opts.structure.as_str() {
+             "grid" if opts.build == "gpu" => {
+                 let g = build::GpuGrid::new(ctx, &opts, &boxes, &instances, &info_buf, &mut params, &mut facts);
+diff --git a/harness/src/techniques/tz_forest.rs b/harness/src/techniques/tz_forest.rs
+index b43f07933d1ce7c3a675bfe84f0f426353206a17..7ad0fd50376b87301f6722a0f57f7ce05a65cc4e 100644
+--- a/harness/src/techniques/tz_forest.rs
++++ b/harness/src/techniques/tz_forest.rs
+@@ -211,6 +211,15 @@ struct Draw {
+     near: f32,
+ }
+ 
++/// The plants' buffer: their records, then the surveyed crowns (two vec4u each, forest/shared.wgsl).
++/// Even an empty stand has one complete record for the vertex binding.
++fn plant_records<'a>(inst: &'a [Instance], world: &World) -> std::borrow::Cow<'a, [u8]> {
++    if inst.is_empty() { return vec![0; 32].into(); }
++    let crowns = world.scene.crowns();
++    if crowns.is_empty() { return bytemuck::cast_slice(inst).into(); }
++    [bytemuck::cast_slice::<_, u8>(inst), bytemuck::cast_slice(crowns)].concat().into()
++}
++
+ struct Quadtree {
+     levels: Vec<Vec<Node>>,
+     /// the angle a pixel covered when the nodes' reaches were worked out
+@@ -272,19 +281,24 @@ impl Quadtree {
+             let at = (node.first + node.count) as usize;
+             let width = world.scene.width_scale(number as usize, scale);
+             let size = if world.scene.has_widths() { [width, scale] } else { [0.0; 2] };
+-            inst[at] = Instance { pos, yaw_scale: pack_yaw_scale(yaw, scale), data, tilt, size };
++            // A record with its own sizes has no use for the packed scale: it holds the number of
++            // the plant's surveyed crown there (from 1; the records follow the plants').
++            let crown = if (number as usize) < world.scene.crowns().len() { number + 1 } else { 0 };
++            let yaw_scale = if size[0] > 0.0 { pack_yaw_scale(yaw, 0.0) | crown << 16 } else { pack_yaw_scale(yaw, scale) };
++            inst[at] = Instance { pos, yaw_scale, data, tilt, size };
++            let growth = world.scene.crown_growth(number as usize);
+             plant[at] = number;
+             node.count += 1;
+             let p = Vec3::from(pos);
+             let extent = scale.max(width);
+-            let r = (v.radius + v.center.length()) * extent;
++            let r = (v.radius + v.center.length()) * scale.max(width * growth);
+             // In SISC v2 an upright plant turns about Y. Enclose the horizontal
+             // corners for every yaw (including its packed rounding), but never
+             // stretch the vertical extent by the crown width or vice versa.
+             // Tilted stems and legacy packs retain the enclosing sphere.
+             if size[0] > 0.0 && tilt == [0, 0] {
+                 let corner = v.bmin.abs().max(v.bmax.abs());
+-                let span = corner.x.hypot(corner.z) * width;
++                let span = corner.x.hypot(corner.z) * width * growth;
+                 let pad = Vec3::splat(0.01);
+                 node.lo = node.lo.min(p + Vec3::new(-span, v.bmin.y * scale, -span) - pad);
+                 node.hi = node.hi.max(p + Vec3::new(span, v.bmax.y * scale, span) + pad);
+@@ -702,8 +716,9 @@ impl ForestBuffers {
+             }
+             if begin < end { ctx.queue.write_buffer(buf, begin as u64, &data[begin..end]); }
+         };
+-        write(&mut self.march_instances, "forest plants", bytemuck::cast_slice(inst),
+-            old.map(|o| bytemuck::cast_slice(&o.instances)));
++        // (the surveyed crowns follow the plants and move with their number, so they are sent whole)
++        let prev = if world.scene.crowns().is_empty() { old.map(|o| bytemuck::cast_slice(&o.instances)) } else { None };
++        write(&mut self.march_instances, "forest plants", &plant_records(inst, world), prev);
+         write(&mut self.cell_start, "forest grid cell starts", bytemuck::cast_slice(&g.start),
+             old.map(|o| bytemuck::cast_slice(&o.grid.start)));
+         write(&mut self.cell_items, "forest grid tree references", bytemuck::cast_slice(&g.items),
+@@ -723,7 +738,7 @@ fn stand_cells(inst: &[Instance], world: &World, g: &Grid) -> Vec<f32> {
+     let n = g.level_n[1] as usize;
+     let size = g.cell * 4.0;
+     let mut cells = vec![0f32; n * n * 2];
+-    let boxes = plant_boxes(inst, world.variants);
++    let boxes = plant_boxes(inst, world.variants, world.scene.crowns());
+     for (i, p) in inst.iter().enumerate() {
+         if world.variants[variant_of(p.data)].kind != KIND_TREE { continue; }
+         let (a, b) = boxes.get(i);
+@@ -817,6 +832,7 @@ impl Forest {
+                     let v = &world.variants[vi];
+                     let width = world.scene.width_scale(i, scale);
+                     let extent = width.max(scale);
++                    let wide = width * world.scene.crown_growth(i);
+                     let base = Vec3::from(pos);
+                     let d = base.distance(frame.cam.pos);
+                     // The shader measures from the rotated centre. Bound its
+@@ -837,11 +853,11 @@ impl Forest {
+                     }
+                     if let Some(horizon) = &self.horizon {
+                         // (upright: its width counts sideways only, its height is the tree's own)
+-                        let (reach, top) = if i < up.len() { (v.radius * width, v.bmax.y * scale) } else { (offset + v.radius * extent, offset + v.radius * extent) };
++                        let (reach, top) = if i < up.len() { (v.radius * wide, v.bmax.y * scale) } else { (offset + v.radius * extent, offset + v.radius * extent) };
+                         if horizon.hides(base + Vec3::new(0.0, top, 0.0), reach) { continue; }
+                     }
+                     let pad = d * frame.pixel_angle * 2.0;
+-                    if !frame.sphere_visible(base, offset + v.radius * extent + pad) { continue; }
++                    if !frame.sphere_visible(base, offset + v.radius * extent.max(wide) + pad) { continue; }
+                 }
+                 self.visible.push([index, plant]);
+             }
+@@ -893,14 +909,12 @@ impl Forest {
+         let t0 = now();
+         let (tree, inst, plants) = Quadtree::forest(world, &far, pixel_angle);
+         facts.push(("march sort ms".into(), now() - t0));
+-        // Even an empty stand must have one complete storage record for the vertex binding.
+-        let records = if inst.is_empty() { &[0u8; 32][..] } else { bytemuck::cast_slice(&inst) };
+-        let march_instances = ctx.buffer_with("forest plants", storage, records);
++        let march_instances = ctx.buffer_with("forest plants", storage, &plant_records(&inst, world));
+         let march_plants = Self::pair_buffer(ctx, plants.len());
+ 
+         // ---- the shadows' grid, over the same records (technique `shadows`, CPU build)
+         let t0 = now();
+-        let g = Grid::build(&plant_boxes(&inst, world.variants), 8.0);
++        let g = Grid::build(&plant_boxes(&inst, world.variants, world.scene.crowns()), 8.0);
+         facts.push(("grid build ms".into(), now() - t0));
+         facts.push(("grid megabytes".into(), (g.start.len() * 4 + g.items.len() * 4 + g.hmax.len() * 4) as f64 / 1e6));
+ 
+@@ -1151,7 +1165,7 @@ impl Forest {
+             jit: [0.0; 4],
+             hand: [hand, xf, quant[0], quant[1]],
+             // (t5_near.rs Settings: blue-noise leaves, the desktop's per-frame dissolve, the occlusion borrowed from the bake)
+-            lod: [cfg.lod, cfg.band, 0.0, 0.5],
++            lod: [cfg.lod, cfg.band, (world.scene.plant_count() * 2) as f32, 0.5],
+             mode: [3, 1, 1 | 4, u32::from(world.scene.has_widths())],
+             shadow: [cfg.dist, cfg.fade, cfg.gnd as f32, cfg.shadow as f32],
+             // (w: a live scene's shadows, `live_trace`)
+@@ -1195,6 +1209,7 @@ impl Technique for Forest {
+         if !self.far.replace_trees(ctx, world) { return false; }
+         let start = now();
+         self.fu.hand[2..].copy_from_slice(&self.far.quant);
++        self.fu.lod[2] = (world.scene.plant_count() * 2) as f32;
+         let pixel_angle = 2.0 * (ctx.fov_y_deg.to_radians() * 0.5).tan() / ctx.targets.height as f32;
+         let (tree, inst, plants) = Quadtree::forest(world, &self.far, pixel_angle);
+         let sort_ms = now() - start;
+@@ -1203,7 +1218,7 @@ impl Technique for Forest {
+         self.touched = sparse.as_ref().map(|(_, cells)| *cells);
+         let grid = match sparse {
+             Some((g, _)) => g,
+-            None => Grid::build(&plant_boxes(&inst, world.variants), 8.0),
++            None => Grid::build(&plant_boxes(&inst, world.variants, world.scene.crowns()), 8.0),
+         };
+         let grid_ms = now() - t0;
+         let grid_mb = ((grid.start.len() + grid.items.len() + grid.hmax.len()) * 4) as f64 / 1e6;

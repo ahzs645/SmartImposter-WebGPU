@@ -1,0 +1,61 @@
+diff --git a/harness/src/shaders/common.wgsl b/harness/src/shaders/common.wgsl
+index 1fe6aec674402ba2c35858a9b85f988eefafe07f..460d631253e1e7f2c4b16528e65a407506967298 100644
+--- a/harness/src/shaders/common.wgsl
++++ b/harness/src/shaders/common.wgsl
+@@ -365,6 +365,16 @@ fn shade_plant(frame: Frame, tx: Texel, look: PlantLook, sun_vis: f32, d: vec3f,
+     let sky_up = vec3f(0.13, 0.20, 0.36);
+     let ground = vec3f(0.05, 0.06, 0.035);
+     var amb = mix(ground, sky_up, n.y * 0.5 + 0.5);
++    if (foliage_only && frame.style.x != 0u) {
++        // PGMaps' grass and herbs: the modelled normals stand up while the blades face every way, so
++        // a mesh lights about half of them from their undersides (fewer seen from above). A texel is
++        // both; weigh the two sides as the meshes show them (forest/mesh.wgsl turns n to the eye).
++        let upper = 0.5 + 0.36 * abs(d.y);
++        let facing = mix(max(-ndl_dir, 0.0), max(ndl_dir, 0.0), upper);
++        let behind = mix(max(ndl_dir, 0.0), max(-ndl_dir, 0.0), upper);
++        direct = (albedo * facing + trans * 2.0 * behind) / PI * E * sun_vis;
++        amb = mix(ground, sky_up, n_dir.y * (upper - 0.5) + 0.5);
++    }
+     if (LIVE_LIGHT && frame.live.w > 0.5) { amb *= sky_light_scale(frame); }
+     if (frame.counters.w != 0u) {
+         return debug_view(frame, n, albedo, ao, sh, albedo / PI * E * max(ndl, 0.0) * sh + albedo * amb * ao);
+diff --git a/harness/src/techniques/forest/mesh.wgsl b/harness/src/techniques/forest/mesh.wgsl
+index f17241edc6079b8899630e0db8d9f0d06827619f..44f290ee1b6955ce3139bd770054e822348a9125 100644
+--- a/harness/src/techniques/forest/mesh.wgsl
++++ b/harness/src/techniques/forest/mesh.wgsl
+@@ -144,6 +144,7 @@ struct MeshOut {
+     @location(7) @interpolate(flat) view_plant: vec3f, // unit vector from the plant's centre to the camera, plant space
+     @location(8) @interpolate(flat) scale_dist: vec2f, // the plant's scale, the camera's distance to its centre
+     @location(9) @interpolate(flat) index: u32,        // the part instance's number in this frame's list
++    @location(10) woody: f32,                          // PGMaps: the bark colour's share, as the bake interpolates it
+ }
+ 
+ @vertex
+@@ -180,6 +181,7 @@ fn vs_mesh(v: MeshIn) -> MeshOut {
+     o.view_plant = normalize((to_cam * rot) / dimensions);
+     o.scale_dist = vec2f(max(tree.width, tree.scale), dist);
+     o.index = v.index;
++    o.woody = select(f32(v.packed.z & 63u) / 63.0, 0.0, (v.packed.z & 128u) != 0u);
+     return o;
+ }
+ 
+@@ -223,7 +225,9 @@ fn mesh_color(v: MeshOut) -> MeshMat {
+     let data = v.ids.y;
+     let vid = data & 0xFFu;
+     let info = variants[vid];
+-    let leaf = (flags & 128u) != 0u;
++    // PGMaps' grass and herbs are leaf all over: a blade fades to its straw tip within a triangle.
++    let foliage_only = fu.mode.w != 0u && info.frame.w > 0.5 && info.frame.w < 1.5;
++    let leaf = foliage_only || (flags & 128u) != 0u;
+     let leaf_id = flags & 63u;
+     let seed = (data >> 8u) & 0x1FFFu;
+     let dry = f32((data >> 21u) & 15u) / 15.0;
+@@ -289,7 +293,7 @@ fn mesh_color(v: MeshOut) -> MeshMat {
+     }
+     if (fu.mode.w != 0u) {
+         let woody = select(f32(leaf_id) / 63.0, 0.0, leaf);
+-        let palette = mix(info.leaf_tint.rgb, info.bark_tint.rgb, woody);
++        let palette = mix(info.leaf_tint.rgb, info.bark_tint.rgb, select(woody, v.woody, foliage_only));
+         var detail = mix(1.0, 0.6 + 0.55 * bark_relief, woody);
+         if (v.uv.x >= 0.0) {
+             opacity = select(0.0, 1.0, ca.a >= 0.45);

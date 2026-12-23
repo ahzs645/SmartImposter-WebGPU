@@ -576,11 +576,33 @@ function applyBurnState(stem, mask, byName) {
   }
 }
 
+// A surveyed crown (`trees.profiles`, 32 numbers a tree: PGMaps' crownProfile.ts): the reach in
+// eight directions, anticlockwise from east, as a share of the tree's half width; then what is left
+// of it at three heights, low to high. The renderer takes their products (pack.rs CrownShape).
+const PROFILE_NUMBERS = 32
+const MAX_CROWN_FACTOR = 4
+const MAX_SHAPED_TREES = 65535
+function crownBytes(profile) {
+  const bytes = new Uint8Array(24)
+  for (let row = 0; row < 3; row++) {
+    for (let sector = 0; sector < 8; sector++) {
+      const factor = profile[sector] * profile[8 + row * 8 + sector]
+      bytes[row * 8 + sector] = Math.round(Math.min(factor, MAX_CROWN_FACTOR) * 255 / MAX_CROWN_FACTOR)
+    }
+  }
+  return bytes
+}
+
 function treesOf(table, byName, origin, terrain, mask) {
   const { fields, species } = table
   const data = numbers(table.data)
   if (!Array.isArray(fields) || FIELDS.some((name, i) => fields[i] !== name) || data.length % fields.length !== 0) {
     throw new Error('SmartImposter could not read the scene’s tree records.')
+  }
+  const { profiles } = table
+  if (profiles && (!(profiles instanceof Float32Array) || profiles.length !== data.length / fields.length * PROFILE_NUMBERS
+      || profiles.some((v) => !finite(v) || v < 0 || v > 6))) {
+    throw new Error('SmartImposter could not read the scene’s crown profiles.')
   }
   const formIndex = fields.indexOf('form')
   const stems = []
@@ -593,6 +615,11 @@ function treesOf(table, byName, origin, terrain, mask) {
     // Keep the supplied elevation where the receiving DEM has no post.
     const stem = { x, y, z: finite(ground) ? ground : z, height, width, tone, variant, yaw: treeYaw(x, y, origin) }
     const resolved = mask ? applyBurnState(stem, mask, byName) : stem
+    if (resolved && profiles && resolved.variant.id !== 'snag') {
+      // (a row that starts with 0 is a tree without a measured crown)
+      const row = o / fields.length * PROFILE_NUMBERS
+      if (profiles[row] > 0) resolved.crown = crownBytes(profiles.subarray(row, row + PROFILE_NUMBERS))
+    }
     if (resolved) stems.push(resolved)
   }
   return stems
@@ -1244,14 +1271,21 @@ export function encodeForest(prepared, tiles = new Map()) {
 
   // SISC v2 orders: upright kind=0 trees first (`0..trees`), then upright non-trees (`trees..upright`),
   // then tilted/lying stems (`upright..upright+tilted`), followed by `far_mask`, followed by
-  // `(upright + tilted)` horizontal width scales.
-  const uprightTrees = []
+  // `(upright + tilted)` horizontal width scales, followed by the surveyed crowns (24 bytes each,
+  // of the first trees; their size and count at bytes 36 and 40).
+  let uprightTrees = []
   const uprightOther = []
   const tilted = []
   for (const stem of all) {
     if (stem.tilted) tilted.push(stem)
     else if (isUprightTree(stem)) uprightTrees.push(stem)
     else uprightOther.push(stem)
+  }
+  // Trees with a surveyed crown come first, so that a record's place is its tree's.
+  const shaped = uprightTrees.filter((stem) => stem.crown).slice(0, MAX_SHAPED_TREES)
+  if (shaped.length) {
+    const first = new Set(shaped)
+    uprightTrees = shaped.concat(uprightTrees.filter((stem) => !first.has(stem)))
   }
   const upright = uprightTrees.concat(uprightOther)
   const treeCount = uprightTrees.length
@@ -1260,7 +1294,13 @@ export function encodeForest(prepared, tiles = new Map()) {
   const totalCount = uprightCount + tiltedCount
   const maskOffset = 48 + uprightCount * 24 + tiltedCount * 32
   const widthOffset = maskOffset + mask.data.length
-  const { bytes, view } = block('SISC', widthOffset + totalCount * 4, 2)
+  const crownOffset = widthOffset + totalCount * 4
+  const { bytes, view } = block('SISC', crownOffset + shaped.length * 24, 2)
+  if (shaped.length) {
+    view.setUint32(36, 24, true)
+    view.setUint32(40, shaped.length, true)
+    shaped.forEach((stem, i) => bytes.set(stem.crown, crownOffset + i * 24))
+  }
   view.setUint32(8, treeCount, true)
   view.setUint32(12, uprightCount, true)
   view.setUint32(16, tiltedCount, true)
@@ -1307,6 +1347,7 @@ export function encodeForest(prepared, tiles = new Map()) {
     upright: uprightCount,
     tilted: tiltedCount,
     grass: grassCount,
+    shaped: shaped.length,
     detailed: detailed.length + [...tiles.values()].reduce((sum, stems) => sum + stems.length, 0),
   }
 }
