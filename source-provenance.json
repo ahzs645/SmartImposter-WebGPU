@@ -26,8 +26,8 @@
     }
   ],
   "composition": {
-    "expectedTree": "dc96fc688b852a690e30f54d18a59a479f3ca30e",
-    "inputsSha256": "c2996728cb3f28f1a6a43d9d97c5d6f94e6bf52cf641e28919218403362a6f88",
+    "expectedTree": "c09ad6e1d334648585338f0c5f805a914d55cc66",
+    "inputsSha256": "0b7b8ac9eb3c8c06dc6565b95cbfb0afcbd4debdefacc5c74bf9c5fb6c83aff3",
     "commitIdentity": {
       "name": "Integration Builder",
       "email": "noreply@local.invalid",
@@ -277,6 +277,38 @@
         "harness/src/shaders/common.wgsl",
         "harness/src/techniques/forest/mesh.wgsl"
       ]
+    },
+    {
+      "file": "patches/0016-larger-tree-table.patch",
+      "purpose": "Hold 96 tree models in the renderer\u2019s fixed tables instead of 64.",
+      "removeWhen": "Upstream sizes these tables by the pack.",
+      "sha256": "86de0346543b119584fed5ebd13c86b97a05a8590066432b3ae9ed057dfe7495",
+      "paths": [
+        "harness/src/techniques/forest/light.wgsl",
+        "harness/src/techniques/forest/march.wgsl",
+        "harness/src/techniques/forest/mesh.wgsl",
+        "harness/src/techniques/shadows/build.wgsl",
+        "harness/src/techniques/shadows/csm.wgsl",
+        "harness/src/techniques/shadows/gbuffer.wgsl",
+        "harness/src/techniques/shadows/resolve.wgsl",
+        "harness/src/techniques/t0_baseline.rs",
+        "harness/src/techniques/t0_baseline.wgsl",
+        "harness/src/techniques/t5_canopy.rs",
+        "harness/src/techniques/t5_canopy_common.wgsl",
+        "harness/src/techniques/t5_canopy_shade.wgsl",
+        "harness/src/techniques/t5_canopy_trees.wgsl",
+        "harness/src/techniques/t5_near.rs",
+        "harness/src/techniques/t5_near.wgsl",
+        "harness/src/techniques/tf_far.rs",
+        "harness/src/techniques/tf_far_bake.wgsl",
+        "harness/src/techniques/tf_far_core.wgsl",
+        "harness/src/techniques/tm_march.rs",
+        "harness/src/techniques/tm_march.wgsl",
+        "harness/src/techniques/ts_shadows.rs",
+        "harness/src/techniques/ts_splats.rs",
+        "harness/src/techniques/ts_splats_common.wgsl",
+        "harness/src/techniques/tz_forest.rs"
+      ]
     }
   ],
   "overlay": [
@@ -308,16 +340,16 @@
       "file": "overlay/pgmaps/bake.mjs",
       "target": "pgmaps/bake.mjs",
       "mode": "100644",
-      "sha256": "c7c1aef88a2fe3aa3e0bf4e76800b04b6aba9b2c9d48748a1822cc87017679f1",
-      "blob": "c55e6545706f54d082366476835d863be8d51c7a",
+      "sha256": "1890def163962437d7c408e1e32fae66ba158d35f1a05fabc3808ab4c81962ee",
+      "blob": "8d1bcb90661df4d2a2a8f49f17d57f9b8ff95d4e",
       "bootstrapSourceUrl": "https://github.com/ahzs645/SmartImposter-WebGPU/blob/19e2a3a70dec8f2d46e327bfc4c68c15e039cb28/pgmaps/bake.mjs"
     },
     {
       "file": "overlay/pgmaps/bake.test.mjs",
       "target": "pgmaps/bake.test.mjs",
       "mode": "100644",
-      "sha256": "57f5f0b511cbbe9459def7fecae71ac8d5bdc15846ccbce04baa33087544b06d",
-      "blob": "3258cb0ff97728b1022579eae02e198ea2ed19e7"
+      "sha256": "9517445c2dd6dca2658b9d109b23b6168601f3f9ce23651b364c1c2befead62f",
+      "blob": "c0099851c687502aaf1aaee81a64092e5365e11d"
     },
     {
       "file": "overlay/pgmaps/build.mjs",

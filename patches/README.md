@@ -18,6 +18,7 @@
 | 13 | `0013-portable-atlases.patch` | Expand BC3/BC5 tree images into RGBA8/RG8 on adapters without BC support. Start one level down to bound memory, with matching frame bounds. | Upstream supports these packs without requiring the BC texture feature. |
 | 14 | `0014-crown-profiles.patch` | Trees whose crown a survey measured (`trees.profiles`) take that shape: each point of the drawing moves out from or in towards the stem by the factor for its height (three rows and the tip's) and bearing, and the stem keeps its girth. Mesh vertices, impostor rays and sun-shadow rays share it; an impostor's ray takes the factor where it passes nearest the stem, so it stays straight. Crowns of about two pixels are left round. | Upstream supports a per-instance crown shape in these passes. |
 | 15 | `0015-grass-light.patch` | Grass and herb meshes take the palette their impostors were baked with, and their impostors the light of both sides of a blade, so a meadow does not change colour where one takes over from the other. | Upstream shades foliage-only meshes and impostors alike. |
+| 16 | `0016-larger-tree-table.patch` | The fixed per-model tables of every technique hold 96 models, not 64: PGMaps' pack has 72. A tree's record has room for 256. | Upstream sizes these tables by the pack. |
 
 The initial patch contents were derived from upstream `a7097fd7947a1d15a3873a9575be92decb92c033` to the user's fork `19e2a3a70dec8f2d46e327bfc4c68c15e039cb28`. That historical fork is provenance, not the required result of every future build.
 

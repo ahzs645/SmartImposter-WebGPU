@@ -12,7 +12,8 @@ export const contentName = (bytes) => createHash('sha256').update(bytes).digest(
 
 const SIDE = 12
 const LEVELS = 3
-const MAX_MODELS = 64
+// (the renderer's tables: patches/0016-larger-tree-table.patch)
+const MAX_MODELS = 96
 const VOXEL_N = 20
 
 const finite = (value) => typeof value === 'number' && Number.isFinite(value)
