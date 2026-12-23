@@ -172,7 +172,7 @@ test('staging refuses overlapping paths and symlinks without altering their dest
   await assert.rejects(validateWorkerBundle(bundle), /Symlink in worker bundle/)
 })
 
-test('accepts up to 64 generated variants and rejects 65', async (t) => {
+test('accepts up to 96 generated variants and rejects 97', async (t) => {
   const { bundle } = await fixture(t)
   const assetPath = join(bundle, 'assets/manifest.json')
   const asset = JSON.parse(await readFile(assetPath, 'utf8'))
@@ -194,7 +194,7 @@ test('accepts up to 64 generated variants and rejects 65', async (t) => {
   await updateFileRecord(bundle, 'assets/manifest.json')
   await validateWorkerBundle(bundle)
 
-  for (let i = 20; i < 65; i++) await addVariant(i)
+  for (let i = 20; i < 97; i++) await addVariant(i)
   await writeFile(assetPath, JSON.stringify(asset))
   await updateFileRecord(bundle, 'assets/manifest.json')
   await assert.rejects(validateWorkerBundle(bundle), /Invalid generated asset variants/)
