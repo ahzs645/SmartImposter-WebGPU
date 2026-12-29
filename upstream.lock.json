@@ -299,6 +299,18 @@
         "harness/src/techniques/ts_splats_common.wgsl",
         "harness/src/techniques/tz_forest.rs"
       ]
+    },
+    {
+      "file": "patches/0017-mesh-surfaces.patch",
+      "purpose": "Draw a page's meshes in patterns or in a picture that repeats over the ground.",
+      "removeWhen": "Upstream offers materials for host meshes.",
+      "sha256": "5696709440dc23d74f6d91a0509724830cac7b4e8976d45808efde36dff0e18b",
+      "paths": [
+        "harness/src/lib.rs",
+        "harness/src/live_scene.rs",
+        "harness/src/shaders/live_mesh.wgsl",
+        "harness/src/shaders/live_surface.wgsl"
+      ]
     }
   ],
   "overlay": [
@@ -322,8 +334,8 @@
       "file": "overlay/pgmaps/README.md",
       "target": "pgmaps/README.md",
       "mode": "100644",
-      "sha256": "2a9eb7817703f9a47e2dc662abc1b7e0d21f597eb2cdc6ce2b6d09f600a7e136",
-      "blob": "893edd9b7e9aac7aedc7fe7398737fe97bbf5e1f",
+      "sha256": "9d67c6f66c10a9bf5c2547e7d67806ea09e1d18bbe980603313e9d56ce57f567",
+      "blob": "36ca51d26826510dc979c13340b0cbf2d1c8d797",
       "bootstrapSourceUrl": "https://github.com/ahzs645/SmartImposter-WebGPU/blob/19e2a3a70dec8f2d46e327bfc4c68c15e039cb28/pgmaps/README.md"
     },
     {
@@ -377,22 +389,22 @@
       "file": "overlay/pgmaps/live.mjs",
       "target": "pgmaps/live.mjs",
       "mode": "100644",
-      "sha256": "ef35ddac4b1901d64820305191cc12eaae72a2b51dc8c264dabf3afb3d2fc505",
-      "blob": "e193dde3717c6cf942f23350b7f1aec744a7ebd4"
+      "sha256": "3a6b8be52ad99cd67ff2cc888952937178347141eb7c77e55f414516dfd8e941",
+      "blob": "fa602a1168f46a7b7740739381979458611c7373"
     },
     {
       "file": "overlay/pgmaps/live.test.mjs",
       "target": "pgmaps/live.test.mjs",
       "mode": "100644",
-      "sha256": "05c14a636500304e3c042ad5795320e4e254f3230b0603257fec2cacf8b01c64",
-      "blob": "7c9c3e231d524da1d0cd1c5855ae67cbfce78be8"
+      "sha256": "39eda5da21af6c1e67b40c7f3018f66487c95b64b567cbdccb81aa22260b4d89",
+      "blob": "8af95d3ccc4526b98249eda2479b2b3c99b51ccd"
     },
     {
       "file": "overlay/pgmaps/pgmaps-engine.js",
       "target": "pgmaps/pgmaps-engine.js",
       "mode": "100644",
-      "sha256": "7e3213b1c152d9203c5f8904725269a66c337ef517e0006579b6a510ac3502a6",
-      "blob": "c23041a080edc0c6060a750ac1f2264e110b971f",
+      "sha256": "4dfb651a81517608f2de06a257e1d612290576f1882d7a993b94a0ef1033437d",
+      "blob": "df14ce8e823e444ec3d8eb9305818bcde1216de2",
       "bootstrapSourceUrl": "https://github.com/ahzs645/SmartImposter-WebGPU/blob/19e2a3a70dec8f2d46e327bfc4c68c15e039cb28/pgmaps/pgmaps-engine.js"
     },
     {
@@ -454,8 +466,8 @@
     "unchangedOmittedSubtrees": "Validated by pinned Git tree identity; unrelated benchmark/media bytes are not downloaded."
   },
   "composition": {
-    "expectedTree": "c09ad6e1d334648585338f0c5f805a914d55cc66",
-    "inputsSha256": "0b7b8ac9eb3c8c06dc6565b95cbfb0afcbd4debdefacc5c74bf9c5fb6c83aff3",
+    "expectedTree": "b4b21bef4ef31d9985dc504012387ee2db04f67e",
+    "inputsSha256": "2b4945220ccf8fa0780a06fb5830f6390cca0c6f0c71dfa45d03acc5160d68fd",
     "commitIdentity": {
       "name": "Integration Builder",
       "email": "noreply@local.invalid",

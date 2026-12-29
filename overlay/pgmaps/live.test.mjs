@@ -83,6 +83,19 @@ test('meshes that do not hold together are refused with their id', () => {
   assert(meshes[0].positions instanceof Float32Array && meshes[0].indices instanceof Uint32Array)
 })
 
+test('a mesh says what it is made of', () => {
+  const patterns = { places: new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 1]), table: new Float32Array([0, 1, 1, 0, 1, 0.4, 0.2, 1]) }
+  const triangle = { positions: [0, 0, 0, 1, 0, 0, 0, 1, 0], normals: [0, 0, 1, 0, 0, 1, 0, 0, 1], colors: new Array(9).fill(1), indices: [0, 1, 2] }
+  const picture = { width: 2, height: 1, metres: 4, data: new Uint8Array(8) }
+  const [bricks, paving, plain] = readMeshes([{ ...triangle, patterns }, { ...triangle, picture }, triangle]).meshes
+  assert.deepEqual(bricks.patterns, patterns)
+  assert.equal(paving.picture.metres, 4)
+  assert.ok(!('patterns' in plain) && !('picture' in plain))
+  assert.throws(() => readMeshes([{ ...triangle, id: 'wall', patterns: { ...patterns, places: patterns.places.slice(3) } }]), /wall: patterns.places/)
+  assert.throws(() => readMeshes([{ ...triangle, id: 'wall', patterns: { ...patterns, table: patterns.table.slice(4) } }]), /wall: 1 names no row/)
+  assert.throws(() => readMeshes([{ ...triangle, id: 'road', picture: { ...picture, width: 3 } }]), /road: a picture holds four bytes/)
+})
+
 test('a frame without a transform for a part leaves it all zeros, which is not drawn', () => {
   const t = partTransforms(new Float32Array(Array.from({ length: 16 }, (_, i) => i + 1)), 3)
   assert.equal(t.length, 48)
