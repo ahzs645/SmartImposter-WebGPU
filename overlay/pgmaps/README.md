@@ -220,6 +220,10 @@ as before.
   pass takes their history from the same pixel (what moves with a live camera stays nearly put on
   the screen) and clips it to the current neighbourhood as usual, so a part crossing the screen
   leaves no trail. When parts move the still-camera average restarts.
+- `mesh-surfaces-v1`: a mesh's `patterns` (metres along and up each face, and a row of a table) are drawn by
+  `live_surface.wgsl`, and its `picture` repeats over the ground with its own smaller levels. Both only choose the
+  colour that goes into the G-buffer. They have pipelines of their own, made when the first such mesh comes, so other
+  meshes are drawn as before.
 - A 2048² sun shadow map, 96 m across and placed ahead of the eye (snapped to its texels), holds
   every lit mesh. The ground, the trees and the meshes read it with four filtered taps, offset from
   the surface further where the sun grazes it; it fades out at its edges. Meshes further away cast no shadow; they still take the trees' traced shadows.

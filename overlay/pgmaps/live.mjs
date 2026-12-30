@@ -4,7 +4,7 @@
 
 export const LIVE_CAPABILITIES = ['live-frames-v1', 'scene-meshes-v1', 'snow-runs-v1', 'frame-points-v1',
   'ground-marks-v1', 'mesh-shapes-v1', 'canopy-snow-v1', 'light-colour-v1', 'auto-exposure-v1', 'night-light-v1',
-  'frame-lamps-v1', 'sky-stars-v1']
+  'frame-lamps-v1', 'sky-stars-v1', 'mesh-surfaces-v1']
 /** Without a frame for this long the view may settle as a road view does. */
 export const LIVE_IDLE_MS = 300
 const DEFAULT_ROUGHNESS = 0.9
@@ -74,6 +74,31 @@ export function rendererWork({ newScene, resize, shadersChanged, nearArrived }) 
   return nearArrived ? 'refresh' : null
 }
 
+/** What a mesh is made of (`mesh-surfaces-v1`): `{ patterns }`, `{ picture }` or nothing for its colours alone. */
+function readSurface(mesh, id, count) {
+  if (mesh.patterns) {
+    const places = floats(mesh.patterns.places, 'patterns.places', id)
+    const table = floats(mesh.patterns.table, 'patterns.table', id)
+    if (places.length !== count * 3) throw new RangeError(`Mesh ${id}: patterns.places needs three numbers for each vertex.`)
+    if (!table.length || table.length % 4 !== 0) throw new RangeError(`Mesh ${id}: patterns.table holds four numbers a row.`)
+    const rows = table.length / 4
+    for (let i = 2; i < places.length; i += 3) {
+      if (!(places[i] >= 0 && Math.round(places[i]) < rows)) throw new RangeError(`Mesh ${id}: ${places[i]} names no row of its patterns.`)
+    }
+    return { patterns: { places, table } }
+  }
+  if (mesh.picture) {
+    const { width, height, metres, data } = mesh.picture
+    if (!Number.isInteger(width) || !Number.isInteger(height) || width < 1 || height < 1 || !(finite(metres) && metres > 0)) {
+      throw new RangeError(`Mesh ${id}: a picture needs its size in pixels and in metres.`)
+    }
+    const bytes = data instanceof Uint8Array ? data : ArrayBuffer.isView(data) ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength) : null
+    if (bytes?.length !== width * height * 4) throw new RangeError(`Mesh ${id}: a picture holds four bytes for each pixel.`)
+    return { picture: { width, height, metres, data: bytes } }
+  }
+  return {}
+}
+
 /**
  * Check and number `pgmaps-meshes`. Moving parts are numbered in the order they appear; every
  * other mesh stands where its instances (16 numbers each) put it, or once where its positions
@@ -103,7 +128,7 @@ export function readMeshes(meshes) {
     vertices += count
     triangles += indices.length / 3 * (moving ? 1 : Math.max(1, instances.length / 16))
     return { id, positions, normals, colors, indices, instances, moving, unlit: mesh.unlit === true, roughness,
-      part: moving ? parts++ : -1, reshaped: mesh.reshaped === true }
+      part: moving ? parts++ : -1, reshaped: mesh.reshaped === true, ...readSurface(mesh, id, count) }
   })
   // reshaped meshes by id: their place among the meshes and their vertex count
   const shapes = new Map()

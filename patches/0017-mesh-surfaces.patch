@@ -1,0 +1,423 @@
+diff --git a/harness/src/lib.rs b/harness/src/lib.rs
+index dc8ad66..24db5e8 100644
+--- a/harness/src/lib.rs
++++ b/harness/src/lib.rs
+@@ -553,6 +553,18 @@ impl Harness {
+         live.add_mesh(device, queue, positions, normals, colors, indices, instances, moving, unlit, roughness, reshaped).map_err(js_err)
+     }
+ 
++    /// Live scenes, `mesh-surfaces-v1`: the mesh last added is made of patterns (three numbers a vertex, four a row).
++    pub fn live_mesh_patterns(&mut self, places: &[f32], table: &[f32]) -> Result<(), JsValue> {
++        let Ctx { device, queue, live, .. } = &mut self.ctx;
++        live.set_patterns(device, queue, places, table).map_err(js_err)
++    }
++
++    /// Live scenes, `mesh-surfaces-v1`: the mesh last added is a picture (sRGB RGBA) that repeats every `metres`.
++    pub fn live_mesh_picture(&mut self, width: u32, height: u32, data: &[u8], metres: f32) -> Result<(), JsValue> {
++        let Ctx { device, queue, live, .. } = &mut self.ctx;
++        live.set_picture(device, queue, width, height, data, metres).map_err(js_err)
++    }
++
+     /// Live scenes: a new shape for the mesh added `index`-th (declared reshaped): positions in its
+     /// own coordinates; normals likewise, or empty for flat ones.
+     pub fn live_shape(&mut self, index: u32, positions: &[f32], normals: &[f32]) -> Result<(), JsValue> {
+diff --git a/harness/src/live_scene.rs b/harness/src/live_scene.rs
+index 5fe38c4..9ba2934 100644
+--- a/harness/src/live_scene.rs
++++ b/harness/src/live_scene.rs
+@@ -142,6 +142,37 @@ struct Mesh {
+     /// a mesh whose vertices a frame may move (`mesh-shapes-v1`): its interleaved vertices and
+     /// triangles kept here, so a new shape rewrites the buffer
+     shape: Option<(Vec<f32>, Vec<u32>)>,
++    /// what its faces are made of (`mesh-surfaces-v1`); without it, its vertices' colours alone
++    dress: Option<Dress>,
++}
++
++/// A mesh's material: a pattern worked out on the card for each vertex's row, or a picture that repeats.
++struct Dress {
++    /// metres along and up the face, and its row in the table; None for a picture
++    places: Option<wgpu::Buffer>,
++    bind: wgpu::BindGroup,
++}
++
++/// Every level of a repeating sRGB picture down to one pixel, each the mean light of four pixels of the last.
++fn picture_levels(width: u32, height: u32, data: &[u8]) -> Vec<(u32, u32, Vec<u8>)> {
++    let light: Vec<f32> = (0..256).map(|v| { let v = v as f32 / 255.0; if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) } }).collect();
++    let screen = |v: f32| ((if v <= 0.003_130_8 { v * 12.92 } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 }) * 255.0 + 0.5) as u8;
++    let mut out = vec![(width, height, data.to_vec())];
++    while let Some((w, h, last)) = out.last().filter(|(w, h, _)| *w > 1 || *h > 1) {
++        let (w, h) = (*w as usize, *h as usize);
++        let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
++        let mut next = vec![255u8; nw * nh * 4];
++        for y in 0..nh {
++            for x in 0..nw {
++                for c in 0..3 {
++                    let at = |i: usize, j: usize| light[last[4 * ((2 * y + j).min(h - 1) * w + (2 * x + i).min(w - 1)) + c] as usize];
++                    next[4 * (y * nw + x) + c] = screen((at(0, 0) + at(1, 0) + at(0, 1) + at(1, 1)) / 4.0);
++                }
++            }
++        }
++        out.push((nw as u32, nh as u32, next));
++    }
++    out
+ }
+ 
+ fn world_box(m: &Mat4, lo: Vec3, hi: Vec3) -> (Vec3, Vec3) {
+@@ -180,6 +211,10 @@ fn shader(device: &wgpu::Device, label: &str, source: &str) -> wgpu::ShaderModul
+ pub struct Live {
+     mesh_layout: wgpu::BindGroupLayout,
+     mesh_pipeline: wgpu::RenderPipeline,
++    dress_layout: wgpu::BindGroupLayout,
++    /// meshes with a pattern, and with a picture; made when the first one comes
++    dress_pipelines: Option<[wgpu::RenderPipeline; 2]>,
++    dress_sampler: wgpu::Sampler,
+     shadow_layout: wgpu::BindGroupLayout,
+     shadow_pipeline: wgpu::RenderPipeline,
+     points_layout: wgpu::BindGroupLayout,
+@@ -242,6 +277,22 @@ impl Live {
+             label: Some("live meshes"),
+             entries: &[uniform_entry(0, vf), storage_entry(1, wgpu::ShaderStages::VERTEX)],
+         });
++        let dress_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
++            label: Some("live mesh surfaces"),
++            entries: &[
++                storage_entry(0, wgpu::ShaderStages::VERTEX),
++                wgpu::BindGroupLayoutEntry { binding: 1, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None },
++                wgpu::BindGroupLayoutEntry { binding: 2, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
++                uniform_entry(3, wgpu::ShaderStages::FRAGMENT),
++            ],
++        });
++        let dress_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
++            label: Some("live mesh pictures"),
++            address_mode_u: wgpu::AddressMode::Repeat, address_mode_v: wgpu::AddressMode::Repeat,
++            mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, mipmap_filter: wgpu::MipmapFilterMode::Linear,
++            anisotropy_clamp: 8,
++            ..Default::default()
++        });
+         let shadow_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+             label: Some("live shadow"),
+             entries: &[uniform_entry(0, wgpu::ShaderStages::VERTEX), storage_entry(1, wgpu::ShaderStages::VERTEX)],
+@@ -416,7 +467,7 @@ impl Live {
+         let light_bind = Self::light_group(device, &light_layout, &uniform, &runs_view, &runs_sampler, &empty_shadow, &compare, &marks, &lamps_u);
+         let small = |label| device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size: 256, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+         Live {
+-            mesh_layout, mesh_pipeline, shadow_layout, shadow_pipeline, points_layout, points_pipeline,
++            mesh_layout, mesh_pipeline, dress_layout, dress_pipelines: None, dress_sampler, shadow_layout, shadow_pipeline, points_layout, points_pipeline,
+             precip_layout, precip_pipeline,
+             precip_u: device.create_buffer(&wgpu::BufferDescriptor { label: Some("live precipitation"), size: 32, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }),
+             precip: (0.0, [0.0; 2]), precip_now: false,
+@@ -557,10 +608,101 @@ impl Live {
+             world_lo: if reshaped && part.is_none() { Vec3::splat(-1e9) } else { world_lo },
+             world_hi: if reshaped && part.is_none() { Vec3::splat(1e9) } else { world_hi },
+             shape: reshaped.then(|| (vb.clone(), indices.to_vec())),
++            dress: None,
+         });
+         Ok(())
+     }
+ 
++    /// The mesh last added is made of patterns: `places` three numbers a vertex (metres along and up its face, its row),
++    /// `table` four a row (pattern, a piece's width and height in metres, strength).
++    pub fn set_patterns(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, places: &[f32], table: &[f32]) -> Result<(), String> {
++        let rows = table.len() / 4;
++        if table.is_empty() || table.len() % 4 != 0 || !table.iter().all(|v| v.is_finite()) || table.chunks_exact(4).any(|r| r[1] <= 0.0 || r[2] <= 0.0) {
++            return Err("a surface's table must hold four numbers a row, with a size over 0".into());
++        }
++        if places.len() % 3 != 0 || places.chunks_exact(3).any(|p| !(p[2] >= 0.0 && ((p[2] + 0.5) as usize) < rows)) {
++            return Err("a surface's places must hold three numbers a vertex, the last a row of its table".into());
++        }
++        let blank = [(1, 1, vec![255u8; 4])];
++        self.dress(device, queue, Some(places), table, &blank, 1.0)
++    }
++
++    /// The mesh last added is a picture (sRGB RGBA) that repeats every `metres` over the ground.
++    pub fn set_picture(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, width: u32, height: u32, data: &[u8], metres: f32) -> Result<(), String> {
++        let most = device.limits().max_texture_dimension_2d;
++        if width == 0 || height == 0 || width > most || height > most || data.len() as u64 != u64::from(width) * u64::from(height) * 4 {
++            return Err("a picture's data must hold four bytes for each of its pixels".into());
++        }
++        if !(metres.is_finite() && metres > 0.0) { return Err("a picture must repeat over a length".into()); }
++        self.dress(device, queue, None, &[0.0; 4], &picture_levels(width, height, data), metres)
++    }
++
++    fn dress(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, places: Option<&[f32]>, table: &[f32], levels: &[(u32, u32, Vec<u8>)], metres: f32) -> Result<(), String> {
++        let Some(mesh) = self.meshes.last_mut() else { return Err("no mesh to dress".into()) };
++        if places.is_some_and(|p| p.len() as u64 * 4 != mesh.vertices.size() / 36 * 12) {
++            return Err("a surface must hold a place for each vertex".into());
++        }
++        let buffer = |label: &str, usage: wgpu::BufferUsages, data: &[f32]| {
++            let b = device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size: (data.len() as u64 * 4).max(16), usage: usage | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
++            const PIECE: usize = 8 << 20;
++            for (k, piece) in data.chunks(PIECE).enumerate() {
++                queue.write_buffer(&b, (k * PIECE * 4) as u64, bytemuck::cast_slice(piece));
++            }
++            b
++        };
++        let texture = device.create_texture(&wgpu::TextureDescriptor {
++            label: Some("live mesh picture"), size: wgpu::Extent3d { width: levels[0].0, height: levels[0].1, depth_or_array_layers: 1 },
++            mip_level_count: levels.len() as u32, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba8UnormSrgb,
++            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, view_formats: &[],
++        });
++        for (k, (w, h, data)) in levels.iter().enumerate() {
++            queue.write_texture(
++                wgpu::TexelCopyTextureInfo { texture: &texture, mip_level: k as u32, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
++                data,
++                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: Some(*h) },
++                wgpu::Extent3d { width: *w, height: *h, depth_or_array_layers: 1 },
++            );
++        }
++        let table = buffer("live mesh surfaces", wgpu::BufferUsages::STORAGE, table);
++        let repeat = buffer("live mesh picture", wgpu::BufferUsages::UNIFORM, &[1.0 / metres, 0.0, 0.0, 0.0]);
++        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
++            label: Some("live mesh surface"),
++            layout: &self.dress_layout,
++            entries: &[
++                wgpu::BindGroupEntry { binding: 0, resource: table.as_entire_binding() },
++                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&texture.create_view(&Default::default())) },
++                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.dress_sampler) },
++                wgpu::BindGroupEntry { binding: 3, resource: repeat.as_entire_binding() },
++            ],
++        });
++        mesh.dress = Some(Dress { places: places.map(|p| buffer("live mesh places", wgpu::BufferUsages::VERTEX, p)), bind });
++        if self.dress_pipelines.is_none() {
++            self.dress_pipelines = Some(self.make_dress_pipelines(device));
++        }
++        Ok(())
++    }
++
++    fn make_dress_pipelines(&self, device: &wgpu::Device) -> [wgpu::RenderPipeline; 2] {
++        let source = format!("{}\n{}", include_str!("shaders/live_mesh.wgsl"), include_str!("shaders/live_surface.wgsl"));
++        let module = shader(device, "live mesh surfaces", &source);
++        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("live mesh surfaces"), bind_group_layouts: &[Some(&self.mesh_layout), Some(&self.dress_layout)], immediate_size: 0 });
++        let targets: Vec<Option<wgpu::ColorTargetState>> = G_FORMATS.iter().map(|&format| Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })).collect();
++        let own = Some(wgpu::VertexBufferLayout { array_stride: 36, step_mode: wgpu::VertexStepMode::Vertex, attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x3] });
++        let places = Some(wgpu::VertexBufferLayout { array_stride: 12, step_mode: wgpu::VertexStepMode::Vertex, attributes: &wgpu::vertex_attr_array![3 => Float32x3] });
++        let make = |label, vs, fs, buffers: &[Option<wgpu::VertexBufferLayout>]| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
++            label: Some(label),
++            layout: Some(&layout),
++            vertex: wgpu::VertexState { module: &module, entry_point: Some(vs), compilation_options: Default::default(), buffers },
++            primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
++            depth_stencil: Some(wgpu::DepthStencilState { format: DEPTH_FORMAT, depth_write_enabled: Some(true), depth_compare: Some(wgpu::CompareFunction::Greater), stencil: Default::default(), bias: Default::default() }),
++            multisample: Default::default(),
++            fragment: Some(wgpu::FragmentState { module: &module, entry_point: Some(fs), compilation_options: Default::default(), targets: &targets }),
++            multiview_mask: None,
++            cache: None,
++        });
++        [make("live mesh patterns", "vs_patterned", "fs_patterned", &[own.clone(), places]), make("live mesh pictures", "vs", "fs_pictured", &[own])]
++    }
++
+     /// Upload the placements after the last `add_mesh`.
+     pub fn commit(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+         let bytes: &[u8] = bytemuck::cast_slice(&self.records);
+@@ -821,13 +963,22 @@ impl Live {
+     /// Into the forest's G-buffer pass (it has the frame's depth attached).
+     pub fn draw_meshes(&self, frame: &FrameInfo, pass: &mut wgpu::RenderPass) {
+         let Some(bind) = &self.mesh_bind else { return };
+-        let mut bound = false;
++        // 0 plain, 1 patterned, 2 pictured
++        let mut bound = None;
+         for mesh in &self.meshes {
+             if !self.drawn(mesh) || !frame.box_visible(mesh.world_lo, mesh.world_hi) { continue; }
+-            if !bound {
+-                pass.set_pipeline(&self.mesh_pipeline);
++            let kind = mesh.dress.as_ref().map_or(0, |d| if d.places.is_some() { 1 } else { 2 });
++            if bound != Some(kind) {
++                match (&self.dress_pipelines, kind) {
++                    (Some(pipelines), 1 | 2) => pass.set_pipeline(&pipelines[kind - 1]),
++                    _ => pass.set_pipeline(&self.mesh_pipeline),
++                }
+                 pass.set_bind_group(0, bind, &[]);
+-                bound = true;
++                bound = Some(kind);
++            }
++            if let Some(dress) = &mesh.dress {
++                pass.set_bind_group(1, &dress.bind, &[]);
++                if let Some(places) = &dress.places { pass.set_vertex_buffer(1, places.slice(..)); }
+             }
+             pass.set_vertex_buffer(0, mesh.vertices.slice(..));
+             pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
+diff --git a/harness/src/shaders/live_mesh.wgsl b/harness/src/shaders/live_mesh.wgsl
+index e5ba5ca..973d3f1 100644
+--- a/harness/src/shaders/live_mesh.wgsl
++++ b/harness/src/shaders/live_mesh.wgsl
+@@ -24,8 +24,7 @@ struct V {
+     @location(3) @interpolate(flat) params: vec4f,
+ }
+ 
+-@vertex
+-fn vs(@location(0) pos: vec3f, @location(1) nrm: vec3f, @location(2) col: vec3f, @builtin(instance_index) ii: u32) -> V {
++fn standing(pos: vec3f, nrm: vec3f, col: vec3f, ii: u32) -> V {
+     let p = placements[ii];
+     let world = (p.model * vec4f(pos, 1.0)).xyz;
+     var o: V;
+@@ -37,6 +36,11 @@ fn vs(@location(0) pos: vec3f, @location(1) nrm: vec3f, @location(2) col: vec3f,
+     return o;
+ }
+ 
++@vertex
++fn vs(@location(0) pos: vec3f, @location(1) nrm: vec3f, @location(2) col: vec3f, @builtin(instance_index) ii: u32) -> V {
++    return standing(pos, nrm, col, ii);
++}
++
+ struct G {
+     @location(0) a: vec4f,
+     @location(1) n: vec4f,
+@@ -46,8 +50,7 @@ struct G {
+ 
+ const KIND_LIVE: u32 = 3u;
+ 
+-@fragment
+-fn fs(v: V) -> G {
++fn seen(v: V) -> G {
+     // the triangle's own facing, for a reshaped mesh whose shape came without normals
+     let facet = cross(dpdx(v.rel), dpdy(v.rel));
+     var n = select(v.normal, facet, v.params.w > 0.5);
+@@ -62,3 +65,8 @@ fn fs(v: V) -> G {
+     o.id = vec2u(0u, KIND_LIVE);
+     return o;
+ }
++
++@fragment
++fn fs(v: V) -> G {
++    return seen(v);
++}
+diff --git a/harness/src/shaders/live_surface.wgsl b/harness/src/shaders/live_surface.wgsl
+new file mode 100644
+index 0000000..d4baa72
+--- /dev/null
++++ b/harness/src/shaders/live_surface.wgsl
+@@ -0,0 +1,135 @@
++// What a live mesh is made of (`mesh-surfaces-v1`), after live_mesh.wgsl: patterns worked out from each face's own
++// metres, or a picture that repeats over the ground. Both give the colour that live_mesh.wgsl's `seen` takes. The
++// patterns are PGMaps' own (src/pages/dev-indoor-maps/materialPatterns.ts, MIT; keep the two in step): each fades to its
++// middle tone as its pieces get as small as the screen's pixels.
++
++@group(1) @binding(0) var<storage, read> looks: array<vec4f>;   // pattern, a piece's width and height (m), strength
++@group(1) @binding(1) var picture: texture_2d<f32>;
++@group(1) @binding(2) var picture_sampler: sampler;
++@group(1) @binding(3) var<uniform> repeats: vec4f;              // x one over the metres that the picture takes
++
++struct Patterned {
++    @builtin(position) clip: vec4f,
++    @location(0) normal: vec3f,
++    @location(1) colour: vec3f,
++    @location(2) rel: vec3f,
++    @location(3) @interpolate(flat) params: vec4f,
++    @location(4) place: vec2f,
++    @location(5) @interpolate(flat) look: vec4f,
++}
++
++@vertex
++fn vs_patterned(@location(0) pos: vec3f, @location(1) nrm: vec3f, @location(2) col: vec3f, @location(3) place: vec3f, @builtin(instance_index) ii: u32) -> Patterned {
++    let v = standing(pos, nrm, col, ii);
++    return Patterned(v.clip, v.normal, v.colour, v.rel, v.params, place.xy, looks[u32(place.z + 0.5)]);
++}
++
++fn sf_hash(p_in: vec2f) -> f32 {
++    var p = fract(p_in * vec2f(0.1031, 0.1030));
++    p += dot(p, p.yx + 33.33);
++    return fract((p.x + p.y) * p.x);
++}
++fn sf_cloud(p: vec2f) -> f32 {
++    let i = floor(p);
++    var f = fract(p);
++    f = f * f * (3.0 - 2.0 * f);
++    return mix(mix(sf_hash(i), sf_hash(i + vec2f(1.0, 0.0)), f.x), mix(sf_hash(i + vec2f(0.0, 1.0)), sf_hash(i + 1.0), f.x), f.y);
++}
++// 1 on a joint at each whole number, as wide as the pixel at least. Then none where the joints run together.
++fn sf_joint(x: f32, wide: f32, pixel: f32) -> f32 {
++    let d = abs(fract(x - 0.5) - 0.5);
++    let w = max(wide, pixel * 0.5);
++    return (1.0 - smoothstep(w - pixel * 0.5, w + pixel * 0.5 + 1e-6, d)) * (wide / w);
++}
++fn sf_seen(pixel: f32) -> f32 { return 1.0 - smoothstep(0.22, 0.6, pixel); }
++
++// `tint` as on a screen; `e` how much of a piece a pixel takes.
++fn sf_pattern(tint: vec3f, place: vec2f, look: vec4f, e: vec2f) -> vec3f {
++    let p = place / look.yz;
++    let pixel = e * look.yz;
++    let kind = i32(look.x + 0.5);
++    let su = sf_seen(e.x);
++    let sv = sf_seen(e.y);
++    let s = su * sv;
++    var tone = 0.0;
++    if (kind == 0) { return tint; }
++    if (kind == 1 || kind == 5) {
++        let brick = kind == 1;
++        let row = floor(p.y);
++        let u = p.x + select(sf_hash(vec2f(row, 7.0)), 0.5 * (row - 2.0 * floor(row / 2.0)), brick);
++        tone = (sf_hash(vec2f(floor(u), row)) - 0.5) * select(0.16, 0.13, brick) * s;
++        tone -= select(0.3, 0.2, brick) * sv * sf_joint(p.y, select(0.05, 0.045, brick), e.y);
++        tone -= select(0.25, 0.2, brick) * s * sf_joint(u, select(0.004, 0.022, brick), e.x);
++        if (!brick) { tone += (sf_cloud(vec2f(place.x * 1.7 + row * 9.0, place.y * 38.0)) - 0.5) * 0.14 * sf_seen(pixel.y * 38.0); }
++    } else if (kind == 6) {
++        let row = floor(p.x);
++        tone = (sf_hash(vec2f(row, 3.0)) - 0.5) * 0.16 * su - 0.3 * su * sf_joint(p.x, 0.05, e.x);
++        tone += (sf_cloud(vec2f(place.x * 38.0, place.y * 1.7 + row * 9.0)) - 0.5) * 0.14 * sf_seen(pixel.x * 38.0);
++    } else if (kind == 2 || kind == 3) {
++        tone = select(sv, su, kind == 2) * 0.11 * sin(6.28318 * select(p.y, p.x, kind == 2));
++    } else if (kind == 4) {
++        tone = (sf_hash(floor(p)) - 0.5) * 0.035 * s - 0.2 * (su * sf_joint(p.x, 0.008, e.x) + sv * sf_joint(p.y, 0.01, e.y));
++    } else if (kind == 7) {
++        tone = su * (0.12 * sf_joint(p.x, 0.05, e.x) - 0.16 * sf_joint(p.x - 0.1, 0.05, e.x)) + (fract(p.x) - 0.5) * 0.02 * su;
++    } else if (kind == 8) {
++        if (s > 0.0) {
++            let i = floor(p);
++            let f = fract(p);
++            var near = 9.0;
++            var next = 9.0;
++            var cell = i;
++            for (var y = -1; y < 2; y++) {
++                for (var x = -1; x < 2; x++) {
++                    let g = vec2f(f32(x), f32(y));
++                    let c = g + 0.5 + 0.38 * (vec2f(sf_hash(i + g), sf_hash(i + g + 57.0)) * 2.0 - 1.0) - f;
++                    let d = dot(c, c);
++                    if (d < near) { next = near; near = d; cell = i + g; } else if (d < next) { next = d; }
++                }
++            }
++            let gap = sqrt(next) - sqrt(near);
++            tone = s * ((sf_hash(cell + 11.0) - 0.5) * 0.42 - 0.22 * (1.0 - smoothstep(0.05, 0.09 + max(e.x, e.y), gap)));
++        }
++    } else if (kind == 9) {
++        tone = s * (sf_hash(floor(p)) - 0.5) * 0.22 + (sf_cloud(place * 0.35) - 0.5) * 0.03;
++    } else if (kind == 10) {
++        tone = (sf_cloud(place * vec2f(0.9, 0.6)) - 0.5) * 0.08 - 0.16 * (su * sf_joint(p.x, 0.006, e.x) + sv * sf_joint(p.y, 0.007, e.y));
++    } else if (kind == 11) {
++        tone = s * (sf_cloud(p * 2.0) - 0.5) * 0.09 + (sf_cloud(place * 0.5) - 0.5) * 0.05;
++    } else if (kind == 12) {
++        let bars = max(su * sf_joint(p.x, 0.03, e.x), sv * sf_joint(p.y, 0.025, e.y));
++        let pane = tint * (1.0 + look.w * ((sf_hash(floor(p)) - 0.5) * 0.16 * s));
++        return mix(pane, vec3f(dot(pane, vec3f(0.35))) + 0.3, bars * 0.55 * look.w);
++    } else if (kind == 13) {
++        let q = floor(p.x) + floor(p.y);
++        tone = s * ((sf_hash(floor(p)) - 0.5) * 0.05 + (q - 2.0 * floor(q / 2.0) - 0.5) * 0.025);
++    } else if (kind == 14) {
++        let q = mat2x2f(0.8, 0.6, -0.6, 0.8) * p;
++        tone = s * ((sf_cloud(vec2f(q.x * 2.6, q.y * 0.8)) - 0.5) * 0.3 + (sf_cloud(vec2f(q.x * 0.7, q.y * 2.2) + 9.0) - 0.5) * 0.2)
++            + (sf_cloud(place * 1.1) - 0.5) * 0.14;
++    }
++    return tint * (1.0 + tone * look.w);
++}
++
++fn sf_screen(c: vec3f) -> vec3f { return select(1.055 * pow(max(c, vec3f(0.0031308)), vec3f(1.0 / 2.4)) - 0.055, c * 12.92, c <= vec3f(0.0031308)); }
++fn sf_linear(c: vec3f) -> vec3f { return select(pow((max(c, vec3f(0.04045)) + 0.055) / 1.055, vec3f(2.4)), c / 12.92, c <= vec3f(0.04045)); }
++
++@fragment
++fn fs_patterned(p: Patterned) -> G {
++    let e = fwidth(p.place / p.look.yz);
++    let tint = sf_pattern(sf_screen(clamp(p.colour, vec3f(0.0), vec3f(1.0))), p.place, p.look, e);
++    return seen(V(p.clip, p.normal, sf_linear(clamp(tint, vec3f(0.0), vec3f(1.0))), p.rel, p.params));
++}
++
++@fragment
++fn fs_pictured(v: V) -> G {
++    let at = (v.rel + frame.cam_pos.xyz) * repeats.x;
++    // A steep bank has the picture from the side, or it would be drawn out down the slope.
++    let n = abs(normalize(v.normal));
++    let over = textureSample(picture, picture_sampler, at.xz);
++    let east = textureSample(picture, picture_sampler, at.zy);
++    let south = textureSample(picture, picture_sampler, at.xy);
++    var colour = mix(select(south, east, n.x > n.z), over, smoothstep(0.6, 0.8, n.y)).rgb;
++    // Wide faint patches, so that the repeat does not show.
++    colour *= 1.0 + 0.16 * (sf_cloud(at.xz * 0.9) - 0.5) + 0.14 * (sf_cloud(at.xz * 0.23 + 7.0) - 0.5);
++    return seen(V(v.clip, v.normal, colour, v.rel, v.params));
++}
