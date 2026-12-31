@@ -1,0 +1,245 @@
+diff --git a/harness/src/gpu.rs b/harness/src/gpu.rs
+index 6fc8750..624ae23 100644
+--- a/harness/src/gpu.rs
++++ b/harness/src/gpu.rs
+@@ -75,12 +75,14 @@ impl Light {
+     }
+ }
+ 
+-/// A camera as the benchmark gives it: position, yaw and pitch in degrees.
++/// A camera as the benchmark gives it: position, yaw and pitch in degrees. `roll`, only from a live
++/// frame that has one (`camera-roll-v1`), leans the head over: clockwise as the viewer feels it.
+ #[derive(Clone, Copy, Debug, PartialEq)]
+ pub struct Camera {
+     pub pos: Vec3,
+     pub yaw: f32,
+     pub pitch: f32,
++    pub roll: f32,
+ }
+ 
+ /// This frame's camera, worked out once for everyone.
+@@ -119,6 +121,11 @@ impl FrameInfo {
+         let fwd = Vec3::new(yaw.sin() * pitch.cos(), pitch.sin(), -yaw.cos() * pitch.cos());
+         let right = fwd.cross(Vec3::Y).normalize();
+         let up = right.cross(fwd);
++        // (exactly level without a roll: no road view passes through the turn)
++        let (right, up) = if cam.roll == 0.0 { (right, up) } else {
++            let (s, c) = cam.roll.to_radians().sin_cos();
++            (right * c - up * s, up * c + right * s)
++        };
+         let aspect = width as f32 / height as f32;
+         let fov = fov_y_deg.to_radians();
+         let proj = Mat4::perspective_infinite_reverse_rh(fov, aspect, crate::live_scene::near());
+diff --git a/harness/src/lib.rs b/harness/src/lib.rs
+index 24db5e8..feb725f 100644
+--- a/harness/src/lib.rs
++++ b/harness/src/lib.rs
+@@ -429,7 +429,8 @@ impl Harness {
+ 
+     /// Draw one frame from the camera at (x, y, z), yaw and pitch in degrees. Returns the CPU
+     /// time spent in this call (ms).
+-    pub fn frame(&mut self, x: f32, y: f32, z: f32, yaw: f32, pitch: f32) -> Result<f64, JsValue> {
++    /// `roll` (absent: level) leans the camera over, clockwise as the viewer feels it.
++    pub fn frame(&mut self, x: f32, y: f32, z: f32, yaw: f32, pitch: f32, roll: Option<f32>) -> Result<f64, JsValue> {
+         let t0 = now();
+         let (Some(terrain), Some(scene), Some(atlases)) = (self.terrain.as_ref(), self.scene.as_ref(), self.atlases.as_ref()) else {
+             return Err(js_err("not started"));
+@@ -437,7 +438,7 @@ impl Harness {
+         let (Some(environment), Some((_, technique))) = (self.environment.as_mut(), self.technique.as_mut()) else {
+             return Err(js_err("not started"));
+         };
+-        let cam = Camera { pos: glam::Vec3::new(x, y, z), yaw, pitch };
++        let cam = Camera { pos: glam::Vec3::new(x, y, z), yaw, pitch, roll: roll.filter(|r| r.is_finite()).unwrap_or(0.0) };
+         self.still = if self.last.as_ref().is_some_and(|l| l.cam == cam) { self.still + 1 } else { 0 };
+         if self.ctx.live.take_changed() { self.still = 0; }
+         if self.ctx.live_shadows && self.last.as_ref().is_some_and(|l| l.fov_y_deg != self.ctx.fov_y_deg) { self.still = 0; }
+@@ -674,6 +675,13 @@ impl Harness {
+         live.set_lamps(queue, lamps, unit);
+     }
+ 
++    /// Live scenes: places where the snow has gone from the crowns (`bared-crowns-v1`), five numbers
++    /// each in the package frame: east, north, how far it reaches (m), the height it reaches up to, and
++    /// the share gone (0-1). They stay until replaced. Empty: none.
++    pub fn live_bared(&mut self, bared: &[f32]) {
++        self.ctx.live.set_bared(&self.ctx.queue, bared);
++    }
++
+     /// Live scenes: the sky's stars (five numbers each: unit direction east, north, up; brightness;
+     /// warmth), kept until replaced. Empty: none.
+     pub fn set_stars(&mut self, stars: &[f32]) {
+diff --git a/harness/src/live_scene.rs b/harness/src/live_scene.rs
+index 9ba2934..d12e56c 100644
+--- a/harness/src/live_scene.rs
++++ b/harness/src/live_scene.rs
+@@ -26,6 +26,8 @@ const SHADOW_HALF: f32 = 48.0;
+ const SHADOW_DEPTH: f32 = 400.0;
+ pub const MAX_POINTS: usize = 8192;
+ pub const MAX_LAMPS: usize = 4;
++/// Places a scene's crowns may be bare at once (`techniques/forest/live_light.wgsl` `Live`).
++pub const MAX_BARED: usize = 32;
+ pub const MAX_STARS: usize = 2048;
+ /// Half the size across of the box of falling snow or rain round the eye (m).
+ const PRECIP_HALF: f32 = 18.0;
+@@ -72,10 +74,29 @@ struct LiveU {
+     runs: [f32; 4],
+     /// groomed snow: columns, rows
+     runs_size: [f32; 4],
+-    /// x groomed snow loaded, y shadow map drawn this frame, z ground marks lie in the map
++    /// x groomed snow loaded, y shadow map drawn this frame, z ground marks lie in the map, w how many
++    /// of `bared` are used
+     flags: [u32; 4],
+     /// ground marks: the window's south-west corner (x, z), one over its extent, one texel (m)
+     marks: [f32; 4],
++    /// where the snow has gone from the crowns (`bared-crowns-v1`), two each: harness x and z, the
++    /// reach (m) and the height it goes up to; then the share gone
++    bared: [[f32; 4]; 2 * MAX_BARED],
++}
++
++/// Where the snow has gone from the crowns, five numbers each in the package frame: east, north, reach
++/// (m), the height it goes up to and the share gone. One that is not finite or takes nothing is left out.
++fn read_bared(values: &[f32]) -> (u32, [[f32; 4]; 2 * MAX_BARED]) {
++    let mut out = [[0.0; 4]; 2 * MAX_BARED];
++    let mut n = 0;
++    for v in values.chunks_exact(5) {
++        if n == MAX_BARED { break; }
++        if !v.iter().all(|x| x.is_finite()) || v[2] <= 0.0 || v[4] <= 0.0 { continue; }
++        out[2 * n] = [v[0], -v[1], v[2], v[3]];
++        out[2 * n + 1] = [v[4].min(1.0), 0.0, 0.0, 0.0];
++        n += 1;
++    }
++    (n as u32, out)
+ }
+ 
+ /// One lamp of `shaders/live_lamps.wgsl`.
+@@ -519,6 +540,7 @@ impl Live {
+         self.shadow_bind = None;
+         self.point_count = 0;
+         self.set_lamps(queue, &[], 0.0);
++        self.set_bared(queue, &[]);
+         self.casters = false;
+         self.changed = true;
+         self.triangles = 0.0;
+@@ -779,6 +801,16 @@ impl Live {
+         }
+     }
+ 
++    /// Where the snow has gone from the crowns (`read_bared`), kept until replaced; empty: nowhere.
++    pub fn set_bared(&mut self, queue: &wgpu::Queue, values: &[f32]) {
++        let (count, bared) = read_bared(values);
++        if count != self.u.flags[3] || bared != self.u.bared {
++            self.u.flags[3] = count;
++            self.u.bared = bared;
++            queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&self.u));
++        }
++    }
++
+     /// The page's stars (`sky-stars-v1`): five numbers each, the unit direction east, north and up,
+     /// brightness and warmth. They stay until replaced; empty: none.
+     pub fn set_stars(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, values: &[f32]) {
+diff --git a/harness/src/techniques/forest/light.wgsl b/harness/src/techniques/forest/light.wgsl
+index a73624b..a41ece2 100644
+--- a/harness/src/techniques/forest/light.wgsl
++++ b/harness/src/techniques/forest/light.wgsl
+@@ -466,6 +466,9 @@ fn fs(@builtin(position) fc: vec4f) -> Lit {
+         sun = mix(sun, exposure, estimate);
+     }
+ 
++    var snowed = frame;
++    if (LIVE_LIGHT && live.flags.w > 0u) { snowed = snowed_frame(world); }
++
+     if (kind == KIND_MESH) {
+         // ---- main.rgen's light of a triangle hit (t5_near.wgsl's, with the shadow)
+         var albedo = a.rgb;
+@@ -474,9 +477,9 @@ fn fs(@builtin(position) fc: vec4f) -> Lit {
+         var leaf = (u32(vb.w + 0.5) & 1u) != 0u;
+         var glossy = (u32(vb.w + 0.5) & 2u) != 0u;
+         var trans = vb.rgb;
+-        if (LIVE_LIGHT && frame.live.w > 0.5 && frame.live.x > 0.0) {
++        if (LIVE_LIGHT && snowed.live.w > 0.5 && snowed.live.x > 0.0) {
+             // snow lying on the crown, as shade_plant lays it on the impostors
+-            let snow = canopy_snow_share(frame, n.y);
++            let snow = canopy_snow_share(snowed, n.y);
+             albedo = mix(albedo, CANOPY_SNOW, snow);
+             trans *= 1.0 - snow;
+             glossy = glossy && snow < 0.5;
+@@ -525,8 +528,8 @@ fn fs(@builtin(position) fc: vec4f) -> Lit {
+         look.dry = f32((data >> 21u) & 15u) / 15.0;
+         look.species_class = info.frame.w;
+         look.trans = info.trans.rgb;
+-        out.colour = vec4f(shade_plant(frame, tx, look, sun, d, t), 1.0);
+-        if (LIVE_LIGHT && lamps.count.x > 0u && frame.counters.w == 0u) { out.colour += vec4f(lamps_on_plant(world, tx, look, d, t), 0.0); }
++        out.colour = vec4f(shade_plant(snowed, tx, look, sun, d, t), 1.0);
++        if (LIVE_LIGHT && lamps.count.x > 0u && frame.counters.w == 0u) { out.colour += vec4f(lamps_on_plant(snowed, world, tx, look, d, t), 0.0); }
+     }
+     // Only plant hits in a driven view carry the coverage tag. Water has negative
+     // alpha and moving parts use 2. No change to an ordinary forest capture.
+diff --git a/harness/src/techniques/forest/live_light.wgsl b/harness/src/techniques/forest/live_light.wgsl
+index 1ca9851..73ae964 100644
+--- a/harness/src/techniques/forest/live_light.wgsl
++++ b/harness/src/techniques/forest/live_light.wgsl
+@@ -8,8 +8,9 @@ struct Live {
+     centre: vec4f,      // xyz the shadow map's centre, w one texel (m)
+     runs: vec4f,        // groomed snow: west, south (package metres), 1 / spacing
+     runs_size: vec4f,   // groomed snow: columns, rows
+-    flags: vec4u,       // x groomed snow loaded, y shadow map drawn, z ground marks lie in the map
++    flags: vec4u,       // x groomed snow loaded, y shadow map drawn, z ground marks lie in the map, w places in `bared`
+     marks: vec4f,       // ground marks: the window's south-west corner (x, z), one over its extent, one texel (m)
++    bared: array<vec4f, 64>, // where the snow has gone from the crowns, two each: x, z, reach (m), up to what height; the share gone
+ }
+ 
+ @group(3) @binding(0) var<uniform> live: Live;
+@@ -23,6 +24,21 @@ struct Live {
+ 
+ const KIND_LIVE: u32 = 3u;
+ 
++// ---- the crowns' snow, where the page says some has gone (`bared-crowns-v1`). A tree brushed or shaken
++// near the eye: the far bands, whose light is worked out once for all their trees, keep theirs.
++// The frame as it lights a plant at `world`, with the snow that is left there.
++fn snowed_frame(world: vec3f) -> Frame {
++    var out = frame;
++    var gone = 0.0;
++    for (var k = 0u; k < min(live.flags.w, 32u); k++) {
++        let at = live.bared[2u * k];
++        let across = 1.0 - smoothstep(0.85, 1.15, distance(world.xz, at.xy) / at.z);
++        gone = max(gone, live.bared[2u * k + 1u].x * across * (1.0 - smoothstep(at.w - 0.4, at.w + 0.6, world.y)));
++    }
++    out.live.x *= 1.0 - gone;
++    return out;
++}
++
+ // ---- the frame's lamps (shaders/live_lamps.wgsl)
+ // On a matt surface, `through` the share a leaf lets past to its far side, hazed over the `t` metres
+ // to the eye. No shadows: what a lamp near the eye shades is out of sight behind what it lights.
+@@ -37,7 +53,7 @@ fn lamps_on(world: vec3f, n: vec3f, albedo: vec3f, through: vec3f, t: f32) -> ve
+ }
+ 
+ // On an impostor's texel: shade_plant's colour, snow and normal (common.wgsl; keep the two in step).
+-fn lamps_on_plant(world: vec3f, tx: Texel, look: PlantLook, d: vec3f, t: f32) -> vec3f {
++fn lamps_on_plant(snowed: Frame, world: vec3f, tx: Texel, look: PlantLook, d: vec3f, t: f32) -> vec3f {
+     let solid = look.species_class > 1.5;
+     let foliage_only = look.species_class > 0.5 && !solid;
+     var leafiness = select(tx.vis.a, 1.0, foliage_only);
+@@ -45,8 +61,8 @@ fn lamps_on_plant(world: vec3f, tx: Texel, look: PlantLook, d: vec3f, t: f32) ->
+     var albedo = tx.albedo_ao.rgb * tx.albedo_ao.rgb * tree_tint(look.seed, leafiness);
+     albedo = mix(albedo, dry_tint(albedo, look.dry), leafiness);
+     let n = select(tx.normal, -tx.normal, dot(tx.normal, d) > 0.0);
+-    if (frame.live.x > 0.0) {
+-        let snow = canopy_snow_share(frame, n.y);
++    if (snowed.live.x > 0.0) {
++        let snow = canopy_snow_share(snowed, n.y);
+         albedo = mix(albedo, CANOPY_SNOW, snow);
+         leafiness *= 1.0 - snow;
+     }
+diff --git a/harness/src/techniques/tf_far.rs b/harness/src/techniques/tf_far.rs
+index 6811d7e..dc336ee 100644
+--- a/harness/src/techniques/tf_far.rs
++++ b/harness/src/techniques/tf_far.rs
+@@ -1298,7 +1298,7 @@ impl Far {
+     fn bake(ctx: &Ctx, world: &World, info_buf: &wgpu::Buffer, tables: &wgpu::Buffer, cfg: &Config, mean_entries: u32) {
+         let d = &ctx.device;
+         // (the harness has not drawn a frame yet: the bake's own `Frame`, for the sun)
+-        let info = FrameInfo::new(Camera { pos: Vec3::ZERO, yaw: 0.0, pitch: 0.0 }, ctx.fov_y_deg, ctx.targets.width, ctx.targets.height, 0, 0, None);
++        let info = FrameInfo::new(Camera { pos: Vec3::ZERO, yaw: 0.0, pitch: 0.0, roll: 0.0 }, ctx.fov_y_deg, ctx.targets.width, ctx.targets.height, 0, 0, None);
+         let uniform = FrameUniform::new(&info, &ctx.light, ctx.targets.width, ctx.targets.height, world.scene.forest_radius, world.terrain.half, 0, 0);
+         let frame = ctx.buffer_with("far bake frame", wgpu::BufferUsages::UNIFORM, bytemuck::bytes_of(&uniform));
+         let nv = world.variants.len() as u32;

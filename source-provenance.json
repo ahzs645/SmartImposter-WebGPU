@@ -26,8 +26,8 @@
     }
   ],
   "composition": {
-    "expectedTree": "b4b21bef4ef31d9985dc504012387ee2db04f67e",
-    "inputsSha256": "2b4945220ccf8fa0780a06fb5830f6390cca0c6f0c71dfa45d03acc5160d68fd",
+    "expectedTree": "79035b2499f6067cd2aafb149c7483884f1aafae",
+    "inputsSha256": "5a3b2df4396f6e032eb0f0142a0292ed7a6a1f1d6fddc7b607048b7fdd5f32a2",
     "commitIdentity": {
       "name": "Integration Builder",
       "email": "noreply@local.invalid",
@@ -321,6 +321,20 @@
         "harness/src/shaders/live_mesh.wgsl",
         "harness/src/shaders/live_surface.wgsl"
       ]
+    },
+    {
+      "file": "patches/0018-rolled-view-and-bare-crowns.patch",
+      "purpose": "Lean a live frame's camera over (camera-roll-v1) and take the snow off the crowns where a frame says it has gone (bared-crowns-v1). A frame without a roll turns nothing, and with no bare places no plant's light is worked out differently.",
+      "removeWhen": "Upstream takes a camera's roll, and per-instance snow on its trees.",
+      "sha256": "89d0b77f3a505215aa70c22eca337e049eae8f6333d219c8d37d73ccdcc5860f",
+      "paths": [
+        "harness/src/gpu.rs",
+        "harness/src/lib.rs",
+        "harness/src/live_scene.rs",
+        "harness/src/techniques/forest/light.wgsl",
+        "harness/src/techniques/forest/live_light.wgsl",
+        "harness/src/techniques/tf_far.rs"
+      ]
     }
   ],
   "overlay": [
@@ -344,8 +358,8 @@
       "file": "overlay/pgmaps/README.md",
       "target": "pgmaps/README.md",
       "mode": "100644",
-      "sha256": "9d67c6f66c10a9bf5c2547e7d67806ea09e1d18bbe980603313e9d56ce57f567",
-      "blob": "36ca51d26826510dc979c13340b0cbf2d1c8d797",
+      "sha256": "d0f794c680744500d194fdb78e85a5bd6387e9e671b4212b4939576d7b2a3dea",
+      "blob": "e7743bebcf088cfef7d74827e264d6ec14446e0d",
       "bootstrapSourceUrl": "https://github.com/ahzs645/SmartImposter-WebGPU/blob/19e2a3a70dec8f2d46e327bfc4c68c15e039cb28/pgmaps/README.md"
     },
     {
@@ -399,22 +413,22 @@
       "file": "overlay/pgmaps/live.mjs",
       "target": "pgmaps/live.mjs",
       "mode": "100644",
-      "sha256": "3a6b8be52ad99cd67ff2cc888952937178347141eb7c77e55f414516dfd8e941",
-      "blob": "fa602a1168f46a7b7740739381979458611c7373"
+      "sha256": "d0a81972a94f1b07602cbe346d297d6feb6dc33f853fb429eddf1025392b32f1",
+      "blob": "5ae109413dadee9801d0bfc731332649cc463a43"
     },
     {
       "file": "overlay/pgmaps/live.test.mjs",
       "target": "pgmaps/live.test.mjs",
       "mode": "100644",
-      "sha256": "39eda5da21af6c1e67b40c7f3018f66487c95b64b567cbdccb81aa22260b4d89",
-      "blob": "8af95d3ccc4526b98249eda2479b2b3c99b51ccd"
+      "sha256": "cd7bca36a5c29f6d7d54d05644dac708bd302fba7b132e8ee731f144271e91da",
+      "blob": "4db10ed283e62571d520a8c7121e2e41b6f9bf13"
     },
     {
       "file": "overlay/pgmaps/pgmaps-engine.js",
       "target": "pgmaps/pgmaps-engine.js",
       "mode": "100644",
-      "sha256": "4dfb651a81517608f2de06a257e1d612290576f1882d7a993b94a0ef1033437d",
-      "blob": "df14ce8e823e444ec3d8eb9305818bcde1216de2",
+      "sha256": "049f84106e564e7e419636e24f0551a1d6324219f2a7dc68dab06642c0ed9f4d",
+      "blob": "3e55f1290b1b81893b68bf83c88a773ba537a481",
       "bootstrapSourceUrl": "https://github.com/ahzs645/SmartImposter-WebGPU/blob/19e2a3a70dec8f2d46e327bfc4c68c15e039cb28/pgmaps/pgmaps-engine.js"
     },
     {

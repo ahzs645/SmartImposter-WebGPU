@@ -205,6 +205,13 @@ as before.
   start of the draw to the GPU finishing it. A frame overtaken before it was drawn gets no answer of
   its own; the newer answer stands for it. Frames before a scene, older ids and frames without a
   usable camera are ignored. 300 ms after the last frame the view settles to 16 samples.
+- `camera-roll-v1`: a frame's `camera.rollDegrees` leans the view over, clockwise as the viewer feels it. It turns the
+  camera's right and up in `gpu.rs` (`FrameInfo::new`), which every pass takes them from; the ground's skyline
+  (`horizon.rs`) is walked in level directions and holds for any roll. Absent or 0: level, by the arithmetic of before.
+- `bared-crowns-v1`: a frame's `bared` names at most 32 places where the snow has gone from the crowns, five numbers
+  each (east, north, reach, the height it goes up to, the share gone). The lighting pass takes that share off
+  `canopySnow` for the meshes and impostors there (`snowed_frame` in `forest/live_light.wgsl`). They stay until a frame
+  gives others, and a new scene has none. The far bands keep their snow: their light is worked out once for all trees.
 - The near plane is the harness's 0.1 m unless a frame asks for a nearer one (at least 0.01 m).
 - `pgmaps-meshes` replaces the meshes; a new scene drops them. Each mesh is uploaded as it is
   (position, normal, linear colour, 36 bytes a vertex; 32-bit indices) with one 128-byte record per

@@ -4,7 +4,7 @@
 
 export const LIVE_CAPABILITIES = ['live-frames-v1', 'scene-meshes-v1', 'snow-runs-v1', 'frame-points-v1',
   'ground-marks-v1', 'mesh-shapes-v1', 'canopy-snow-v1', 'light-colour-v1', 'auto-exposure-v1', 'night-light-v1',
-  'frame-lamps-v1', 'sky-stars-v1', 'mesh-surfaces-v1']
+  'frame-lamps-v1', 'sky-stars-v1', 'mesh-surfaces-v1', 'camera-roll-v1', 'bared-crowns-v1']
 /** Without a frame for this long the view may settle as a road view does. */
 export const LIVE_IDLE_MS = 300
 const DEFAULT_ROUGHNESS = 0.9
@@ -48,10 +48,11 @@ function validCamera(camera) {
     && finite(camera.bearingDegrees) && finite(camera.pitchDegrees) && finite(camera.verticalFovDegrees)
 }
 
-/** A frame's camera as the worker's lens (the road view's `pgmaps-camera` fields). */
+/** A frame's camera as the worker's lens (the road view's `pgmaps-camera` fields). `rollDegrees` is `camera-roll-v1`: absent, level. */
 export function frameLens(frame) {
   const { position, bearingDegrees, pitchDegrees, verticalFovDegrees } = frame.camera
-  return { position: [...position], bearingDegrees, pitchDegrees, rollDegrees: 0, verticalFovDegrees }
+  const { rollDegrees } = frame.camera
+  return { position: [...position], bearingDegrees, pitchDegrees, rollDegrees: finite(rollDegrees) ? rollDegrees : 0, verticalFovDegrees }
 }
 
 /**
@@ -270,8 +271,9 @@ export function framePoints(points) {
   return points instanceof Float32Array ? points.subarray(0, whole) : Float32Array.from(points.slice(0, whole))
 }
 
-/** At most this many lamps a frame, and stars in a sky. */
+/** At most this many lamps a frame, places bare of snow, and stars in a sky. */
 export const MAX_LAMPS = 4
+export const MAX_BARED = 32
 export const MAX_STARS = 2048
 
 /** The first `most` whole groups of `each` numbers, or none when `value` is not a list of numbers. */
@@ -286,6 +288,13 @@ function groups(value, each, most) {
  * points, its colour (linear), strength, reach (m) and half angle (degrees). Absent: none.
  */
 export const frameLamps = (lamps) => groups(lamps, 12, MAX_LAMPS)
+
+/**
+ * Where the snow has gone from the crowns (`bared-crowns-v1`), five numbers each in the package frame: east,
+ * north, how far it reaches (m), the height it goes up to and the share gone (0-1). It stays until a frame
+ * gives another, so a frame without the field changes nothing: `null`.
+ */
+export const frameBared = (bared) => bared == null ? null : groups(bared, 5, MAX_BARED)
 
 /**
  * The stars of `pgmaps-environment` (`sky-stars-v1`), five numbers each: the unit direction east, north
