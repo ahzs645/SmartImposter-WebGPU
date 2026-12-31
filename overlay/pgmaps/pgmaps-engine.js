@@ -1,6 +1,6 @@
 import init, { Harness, take_errors, unbrotli } from './pkg/si_web_harness.js'
 import { applyTileUpdates, encodeInstanceUpdate, encodeForest, lightFor, prepareScene, speciesVariants } from './scene.mjs'
-import { FrameQueue, LIVE_IDLE_MS, MarkQueue, ShapeQueue, frameLamps, framePoints, frameLens, groomedSnowTexture, liveLight, meterBoost,
+import { FrameQueue, LIVE_IDLE_MS, MarkQueue, ShapeQueue, frameBared, frameLamps, framePoints, frameLens, groomedSnowTexture, liveLight, meterBoost,
   partTransforms, readMeshes, readShape, rendererWork, shapeChange, skyStars, sceneVariants, loadPackFiles, groomedSnowScene } from './live.mjs'
 import { PipelineStore, standInScene } from './pipelines.mjs'
 
@@ -10,7 +10,7 @@ const CAPABILITIES = ['forest-light-v1', 'packed-arrays', 'packed-arrays-v2', 's
   'live-frames-v1', 'scene-meshes-v1', 'snow-runs-v1', 'frame-points-v1', 'ground-marks-v1', 'mesh-shapes-v1',
   'canopy-snow-v1', 'light-colour-v1', 'auto-exposure-v1', 'night-light-v1',
   'frame-lamps-v1', 'sky-stars-v1', 'mesh-surfaces-v1', 'crown-profiles-v1',
-  'crown-tips-v1', 'tree-drawings-v1']
+  'crown-tips-v1', 'tree-drawings-v1', 'camera-roll-v1', 'bared-crowns-v1']
 const TECHNIQUE = 'forest'
 const MAX_PIXELS = 1_300_000
 const options = new URL(import.meta.url).searchParams
@@ -32,6 +32,8 @@ let liveDrawn = 0, marksUsed = false, framed = false, reshapedMeshes = new Map()
 // Once a scene is driven live (a frame or meshes), its light is the live scenes' own (scene.mjs
 // lightFor): the sun sets, cloud takes it away and the sky's light dims at night.
 let liveScene = false, appliedLive = null
+// Where the snow has gone from the crowns, from the newest frame that said (drawn or skipped). A new scene has none.
+let bared = new Float32Array(0)
 // exposure: 'auto': the metered raise over the exposure worked out from the sun, eased frame by frame
 let boost = 1
 // A live frame's GPU work may still be running while the next frame is recorded (at most
@@ -46,6 +48,7 @@ function endLive() {
   shapes.reset()
   pendingMeshes = null
   liveScene = false
+  bared = new Float32Array(0)
 }
 function samePose(a, b) {
   return a && b && a.position.every((v, i) => v === b.position[i]) &&
@@ -429,12 +432,13 @@ async function draw(now) {
       framed = true
       harness.live_frame(liveFrame.near ?? 0, partTransforms(liveFrame.transforms, liveParts), framePoints(liveFrame.points))
       harness.live_lamps(frameLamps(liveFrame.lamps), lighting.lampLight ?? 0)
+      harness.live_bared(bared)
     }
     const gap = lens.viewingGap
     harness.set_viewing_gap(gap?.bearingDegrees ?? 0, gap?.halfAngleDegrees ?? 0, gap?.lengthMeters ?? 0)
     const [east, north, height] = lens.position
     const started = performance.now()
-    harness.frame(east, height, -north, lens.bearingDegrees, clamp(lens.pitchDegrees, -89.99, 89.99))
+    harness.frame(east, height, -north, lens.bearingDegrees, clamp(lens.pitchDegrees, -89.99, 89.99), lens.rollDegrees || undefined)
     const finished = () => {
       // Drain timestamp results even when the consumer does not need a stats message this frame.
       const span = JSON.parse(harness.gpu_span_names()).length + 2
@@ -555,7 +559,10 @@ async function receive(data) {
     case 'pgmaps-frame':
       if (!requestedScene) return
       // marks and shapes count even when this frame's picture is never drawn
-      if (marks.push(data)) shapes.offer(data.shapes)
+      if (marks.push(data)) {
+        shapes.offer(data.shapes)
+        bared = frameBared(data.bared) ?? bared
+      }
       liveScene = true
       if (!frames.offer(data)) {
         changed()

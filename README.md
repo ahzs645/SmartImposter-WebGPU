@@ -129,7 +129,8 @@ The worker also advertises `live-frames-v1`, `scene-meshes-v1`, `snow-runs-v1`, 
 `docs/engine-live-scenes.md`): a page sends `pgmaps-frame` for each picture (camera, moving parts,
 points, marks pressed into the ground, new shapes), `pgmaps-meshes` for its own solid meshes,
 optionally `snowRuns` in the scene package, and `canopySnow`, `sunColour`, `skyColour`,
-`exposure: 'auto'` and `nightLight` in `pgmaps-environment`. Each frame is drawn once at full size and answered with `pgmaps-engine-frame { id, ms }`.
+`exposure: 'auto'` and `nightLight` in `pgmaps-environment`. `camera-roll-v1` leans a frame's camera
+over and `bared-crowns-v1` takes the snow off the crowns at the places a frame names. Each frame is drawn once at full size and answered with `pgmaps-engine-frame { id, ms }`.
 The handling is in `overlay/pgmaps/live.mjs`, the drawing in `patches/0011-pgmaps-live-scenes.patch`;
 `overlay/pgmaps/README.md` ("Live scenes") describes both. With none of these messages a road view
 draws exactly as before.

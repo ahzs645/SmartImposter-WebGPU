@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { FrameQueue, LIVE_CAPABILITIES, MarkQueue, METER_KEY, ShapeQueue, framePoints, meterBoost, meterCap, frameLens, groomedSnowScene, groomedSnowTexture, liveLight,
-  frameLamps, partTransforms, readMeshes, readShape, rendererWork, shapeChange, skyStars, sceneVariants, loadPackFiles } from './live.mjs'
+  frameBared, frameLamps, partTransforms, readMeshes, readShape, rendererWork, shapeChange, skyStars, sceneVariants, loadPackFiles } from './live.mjs'
 import { encodeForest, lightFor, nightLightOf, prepareScene } from './scene.mjs'
 import { readFile } from 'node:fs/promises'
 
@@ -51,6 +51,9 @@ test('frames without a usable camera are refused', () => {
   assert(!q.offer(null))
   const lens = frameLens(frame(1))
   assert.deepEqual(lens, { position: [1, 2, 3], bearingDegrees: 90, pitchDegrees: -5, rollDegrees: 0, verticalFovDegrees: 58 })
+  // camera-roll-v1
+  assert.equal(frameLens({ id: 1, camera: { ...camera, rollDegrees: 11.5 } }).rollDegrees, 11.5)
+  assert.equal(frameLens({ id: 1, camera: { ...camera, rollDegrees: NaN } }).rollDegrees, 0)
   assert.notEqual(lens.position, camera.position)
 })
 
@@ -480,6 +483,15 @@ test('a frame carries at most four whole lamps; without the field there are none
   assert.deepEqual([...frameLamps(Float32Array.from(lamp))], [...Float32Array.from(lamp)])
   assert.equal(frameLamps([...lamp, 5, 6, 7]).length, 12)
   assert.equal(frameLamps(Float32Array.from(Array.from({ length: 6 }, () => lamp).flat())).length, 48)
+})
+
+test('bare places are whole and at most 32; a frame without the field says nothing of them', () => {
+  const place = [10, 20, 1.5, 905, 1]
+  assert.equal(frameBared(undefined), null)
+  assert.equal(frameBared(null), null)
+  assert.equal(frameBared([]).length, 0, 'an empty list clears them')
+  assert.deepEqual([...frameBared([...place, 1, 2])], place)
+  assert.equal(frameBared(Float32Array.from(Array.from({ length: 40 }, () => place).flat())).length, 160)
 })
 
 test('a lamp is the light of the night near it, and nothing by day', () => {
